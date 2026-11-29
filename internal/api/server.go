@@ -61,6 +61,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/peers", s.authorize(http.HandlerFunc(s.getPeers)))
 	s.mux.Handle("GET /api/v1/messages", s.authorize(http.HandlerFunc(s.getMessages)))
 	s.mux.Handle("POST /api/v1/messages", s.authorize(http.HandlerFunc(s.sendMessage)))
+	s.mux.Handle("POST /api/v1/messages/retry", s.authorize(http.HandlerFunc(s.retryMessage)))
+	s.mux.Handle("DELETE /api/v1/messages/failed/{message_id}", s.authorize(http.HandlerFunc(s.deleteFailedMessage)))
 	s.mux.Handle("POST /api/v1/files", s.authorize(http.HandlerFunc(s.sendFile)))
 	s.mux.Handle("GET /api/v1/updates", s.authorize(http.HandlerFunc(s.getUpdate)))
 	s.mux.Handle("GET /api/v1/groups", s.authorize(http.HandlerFunc(s.getGroups)))
@@ -178,6 +180,8 @@ func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 	result, sendErr := s.core.SendFile(chatID, request.FormValue("caption"), path, ttl)
+	// A saved send_error is a successful local acceptance. Keep its attachment
+	// available for manual retry, including after the bot restarts.
 	if sendErr != nil {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.logger.Warn("remove failed upload", "error", err)
@@ -261,6 +265,32 @@ func (s *Server) inviteToGroup(response http.ResponseWriter, request *http.Reque
 		return
 	}
 	result, err := s.core.InviteToGroup(body.GroupID, body.UserID)
+	s.respondNative(response, result, err)
+}
+
+func (s *Server) retryMessage(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		MessageID string `json:"message_id"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.MessageID) == "" {
+		writeError(response, http.StatusBadRequest, "message_id is required")
+		return
+	}
+	result, err := s.core.RetryMessage(body.MessageID)
+	s.respondNative(response, result, err)
+}
+
+func (s *Server) deleteFailedMessage(response http.ResponseWriter, request *http.Request) {
+	messageID := request.PathValue("message_id")
+	if strings.TrimSpace(messageID) == "" {
+		writeError(response, http.StatusBadRequest, "message_id is required")
+		return
+	}
+	result, err := s.core.DeleteFailedMessage(messageID)
 	s.respondNative(response, result, err)
 }
 
