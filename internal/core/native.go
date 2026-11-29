@@ -15,6 +15,8 @@ typedef char* (*search_peers_fn)(long, char*);
 typedef char* (*get_messages_paginated_fn)(long, char*, int, int);
 typedef char* (*send_message_fn)(long, char*, char*, int);
 typedef char* (*send_file_fn)(long, char*, char*, char*, int);
+typedef char* (*retry_message_fn)(long, char*);
+typedef char* (*delete_failed_message_fn)(long, char*);
 typedef char* (*get_event_fn)(long, int);
 typedef char* (*get_groups_fn)(long);
 typedef char* (*create_group_fn)(long, char*);
@@ -33,6 +35,8 @@ typedef struct {
 	get_messages_paginated_fn get_messages_paginated;
 	send_message_fn send_message;
 	send_file_fn send_file;
+	retry_message_fn retry_message;
+	delete_failed_message_fn delete_failed_message;
 	get_event_fn get_event;
 	get_groups_fn get_groups;
 	create_group_fn create_group;
@@ -76,6 +80,8 @@ static huginn_api* api_open(const char *path, char **error) {
 	LOAD_SYMBOL(api, get_messages_paginated, "messenger_get_messages_paginated", get_messages_paginated_fn, error);
 	LOAD_SYMBOL(api, send_message, "messenger_send_message", send_message_fn, error);
 	LOAD_SYMBOL(api, send_file, "messenger_send_file", send_file_fn, error);
+	LOAD_SYMBOL(api, retry_message, "messenger_retry_message", retry_message_fn, error);
+	LOAD_SYMBOL(api, delete_failed_message, "messenger_delete_failed_message", delete_failed_message_fn, error);
 	LOAD_SYMBOL(api, get_event, "messenger_get_event", get_event_fn, error);
 	LOAD_SYMBOL(api, get_groups, "messenger_get_groups", get_groups_fn, error);
 	LOAD_SYMBOL(api, create_group, "messenger_create_group", create_group_fn, error);
@@ -104,6 +110,8 @@ static char* api_search_peers(huginn_api *api, long handle, char *query) { retur
 static char* api_get_messages_paginated(huginn_api *api, long handle, char *chat, int limit, int offset) { return api->get_messages_paginated(handle, chat, limit, offset); }
 static char* api_send_message(huginn_api *api, long handle, char *chat, char *text, int ttl) { return api->send_message(handle, chat, text, ttl); }
 static char* api_send_file(huginn_api *api, long handle, char *chat, char *caption, char *path, int ttl) { return api->send_file(handle, chat, caption, path, ttl); }
+static char* api_retry_message(huginn_api *api, long handle, char *message) { return api->retry_message(handle, message); }
+static char* api_delete_failed_message(huginn_api *api, long handle, char *message) { return api->delete_failed_message(handle, message); }
 static char* api_get_event(huginn_api *api, long handle, int timeout_ms) { return api->get_event(handle, timeout_ms); }
 static char* api_get_groups(huginn_api *api, long handle) { return api->get_groups(handle); }
 static char* api_create_group(huginn_api *api, long handle, char *name) { return api->create_group(handle, name); }
@@ -222,6 +230,8 @@ func (n *Native) GetMessages(chatID string, limit, offset int) (json.RawMessage,
 	})
 }
 
+// SendMessage acknowledges local persistence. Inspect message events or history
+// for send_error before assuming that the message has entered the delivery queue.
 func (n *Native) SendMessage(chatID, text string, ttlSeconds int) (json.RawMessage, error) {
 	chat := C.CString(chatID)
 	textValue := C.CString(text)
@@ -232,6 +242,7 @@ func (n *Native) SendMessage(chatID, text string, ttlSeconds int) (json.RawMessa
 	})
 }
 
+// SendFile retains the local path for manual retry when the recipient is unknown.
 func (n *Native) SendFile(chatID, caption, path string, ttlSeconds int) (json.RawMessage, error) {
 	chat := C.CString(chatID)
 	captionValue := C.CString(caption)
@@ -242,6 +253,18 @@ func (n *Native) SendFile(chatID, caption, path string, ttlSeconds int) (json.Ra
 	return n.call(func() *C.char {
 		return C.api_send_file(n.api, n.handle, chat, captionValue, pathValue, C.int(ttlSeconds))
 	})
+}
+
+func (n *Native) RetryMessage(messageID string) (json.RawMessage, error) {
+	value := C.CString(messageID)
+	defer C.free(unsafe.Pointer(value))
+	return n.call(func() *C.char { return C.api_retry_message(n.api, n.handle, value) })
+}
+
+func (n *Native) DeleteFailedMessage(messageID string) (json.RawMessage, error) {
+	value := C.CString(messageID)
+	defer C.free(unsafe.Pointer(value))
+	return n.call(func() *C.char { return C.api_delete_failed_message(n.api, n.handle, value) })
 }
 
 func (n *Native) GetUpdate(timeout time.Duration) (json.RawMessage, error) {

@@ -15,7 +15,7 @@ func TestBotPeerFlagIsAlwaysVeryThick(t *testing.T) {
 	}
 }
 
-func TestNativeSendReturnsPreparationErrorsAndCommitsBeforeSuccess(t *testing.T) {
+func TestNativeSendAcceptsUnknownRecipientAndCommitsBeforeSuccess(t *testing.T) {
 	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
 	if library == "" {
 		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
@@ -34,8 +34,23 @@ func TestNativeSendReturnsPreparationErrorsAndCommitsBeforeSuccess(t *testing.T)
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if _, err := client.SendMessage("unknown-recipient", "draft", 0); err == nil {
-		t.Fatal("unknown recipient reported success")
+	if _, err := client.SendMessage("unknown-recipient", "draft", 120); err != nil {
+		t.Fatal("unknown recipient was not saved locally:", err)
+	}
+	failedRaw, err := client.GetMessages("unknown-recipient", 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed []struct {
+		MsgID      string `json:"msg_id"`
+		SendError  string `json:"send_error"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}
+	if err := json.Unmarshal(failedRaw, &failed); err != nil {
+		t.Fatal(err)
+	}
+	if len(failed) != 1 || failed[0].MsgID == "" || failed[0].SendError != "recipient not found" || failed[0].TTLSeconds != 120 {
+		t.Fatal("accepted failure is missing from local history or lost its TTL")
 	}
 	raw, err := client.CreateGroup("delivery regression")
 	if err != nil {

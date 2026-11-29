@@ -13,6 +13,8 @@ type Client interface {
 	GetMessages(chatID string, limit, offset int) (json.RawMessage, error)
 	SendMessage(chatID, text string, ttlSeconds int) (json.RawMessage, error)
 	SendFile(chatID, caption, path string, ttlSeconds int) (json.RawMessage, error)
+	RetryMessage(messageID string) (json.RawMessage, error)
+	DeleteFailedMessage(messageID string) (json.RawMessage, error)
 	GetUpdate(timeout time.Duration) (json.RawMessage, error)
 	GetGroups() (json.RawMessage, error)
 	CreateGroup(name string) (json.RawMessage, error)

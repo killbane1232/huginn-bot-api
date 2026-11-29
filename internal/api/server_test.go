@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/killbane1232/huginn-bot-api/internal/core"
 )
 
 type fakeCore struct {
@@ -21,6 +23,8 @@ type fakeCore struct {
 	messageTTL  int
 	updateWait  time.Duration
 	filePath    string
+	retriedID   string
+	deletedID   string
 	err         error
 }
 
@@ -42,6 +46,14 @@ func (f *fakeCore) SendFile(_, _, path string, _ int) (json.RawMessage, error) {
 	f.filePath = path
 	return json.RawMessage(`{"status":"ok"}`), f.err
 }
+func (f *fakeCore) RetryMessage(id string) (json.RawMessage, error) {
+	f.retriedID = id
+	return json.RawMessage(`{"status":"ok","message":{"msg_id":"m1","text":"retried"}}`), f.err
+}
+func (f *fakeCore) DeleteFailedMessage(id string) (json.RawMessage, error) {
+	f.deletedID = id
+	return json.RawMessage(`{"status":"ok"}`), f.err
+}
 func (f *fakeCore) GetUpdate(timeout time.Duration) (json.RawMessage, error) {
 	f.updateWait = timeout
 	return json.RawMessage(`{"type":"message","data":{"id":"m1"}}`), f.err
@@ -59,27 +71,13 @@ func (f *fakeCore) MarkRead(string) (json.RawMessage, error) {
 	return json.RawMessage(`{"status":"ok"}`), f.err
 }
 
-func newTestServer(t *testing.T, client coreForTest) http.Handler {
+func newTestServer(t *testing.T, client core.Client) http.Handler {
 	t.Helper()
 	server, err := New(client, "secret-token", t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return server
-}
-
-type coreForTest interface {
-	Close() error
-	GetMe() (json.RawMessage, error)
-	GetPeers(string) (json.RawMessage, error)
-	GetMessages(string, int, int) (json.RawMessage, error)
-	SendMessage(string, string, int) (json.RawMessage, error)
-	SendFile(string, string, string, int) (json.RawMessage, error)
-	GetUpdate(time.Duration) (json.RawMessage, error)
-	GetGroups() (json.RawMessage, error)
-	CreateGroup(string) (json.RawMessage, error)
-	InviteToGroup(string, string) (json.RawMessage, error)
-	MarkRead(string) (json.RawMessage, error)
 }
 
 func authorized(request *http.Request) *http.Request {
@@ -115,6 +113,57 @@ func TestRejectsUnknownJSONFields(t *testing.T) {
 	newTestServer(t, &fakeCore{}).ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
+func TestFailedMessageActions(t *testing.T) {
+	for _, test := range []struct {
+		name, method, path, body string
+		authorized               bool
+		coreError                error
+		status                   int
+		called                   bool
+	}{
+		{"retry", http.MethodPost, "/api/v1/messages/retry", `{"message_id":"m1"}`, true, nil, http.StatusOK, true},
+		{"delete", http.MethodDelete, "/api/v1/messages/failed/m1", "", true, nil, http.StatusOK, true},
+		{"retry unauthorized", http.MethodPost, "/api/v1/messages/retry", `{"message_id":"m1"}`, false, nil, http.StatusUnauthorized, false},
+		{"delete unauthorized", http.MethodDelete, "/api/v1/messages/failed/m1", "", false, nil, http.StatusUnauthorized, false},
+		{"missing ID", http.MethodPost, "/api/v1/messages/retry", `{}`, true, nil, http.StatusBadRequest, false},
+		{"blank ID", http.MethodPost, "/api/v1/messages/retry", `{"message_id":" "}`, true, nil, http.StatusBadRequest, false},
+		{"unknown field", http.MethodPost, "/api/v1/messages/retry", `{"message_id":"m1","ttl_seconds":10}`, true, nil, http.StatusBadRequest, false},
+		{"multiple objects", http.MethodPost, "/api/v1/messages/retry", `{"message_id":"m1"}{}`, true, nil, http.StatusBadRequest, false},
+		{"retry failure", http.MethodPost, "/api/v1/messages/retry", `{"message_id":"m1"}`, true, errors.New("recipient not found"), http.StatusBadGateway, true},
+		{"delete failure", http.MethodDelete, "/api/v1/messages/failed/m1", "", true, errors.New("failed message no longer exists"), http.StatusBadGateway, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &fakeCore{err: test.coreError}
+			request := httptest.NewRequest(test.method, test.path, bytes.NewBufferString(test.body))
+			if test.authorized {
+				authorized(request)
+			}
+			response := httptest.NewRecorder()
+			newTestServer(t, client).ServeHTTP(response, request)
+			if response.Code != test.status {
+				t.Fatalf("status = %d, want %d", response.Code, test.status)
+			}
+			id := client.retriedID
+			if test.method == http.MethodDelete {
+				id = client.deletedID
+			}
+			if (test.called && id != "m1") || (!test.called && id != "") {
+				t.Fatalf("unexpected native call, message ID = %q", id)
+			}
+			if test.status == http.StatusOK && test.method == http.MethodPost {
+				var result struct {
+					Message struct {
+						ID string `json:"msg_id"`
+					} `json:"message"`
+				}
+				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.Message.ID != "m1" {
+					t.Fatal("retry response lost the updated message")
+				}
+			}
+		})
 	}
 }
 
