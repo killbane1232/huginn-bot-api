@@ -4,11 +4,11 @@ This is an independent Go repository for the Huginn Bot API. The workspace root
 is not a Git repository. Run Git commands in this directory.
 
 Huginn Messenger is the Git submodule `third_party/huginn-messenger`, pinned to
-the published Go RNS core from its `reticulum` branch. `make core` and `make all`
+the published Go RNS core from its `main` branch. `make core` and `make all`
 initialize the recorded gitlink with `git submodule update --init --recursive
---checkout` and compile its C ABI shared library. Do not use `--remote`: the core's
-main branch does not yet include RNS. Local core edits stop the update; do not
-discard them. Use `make docker-build` or `make docker-up` before creating the
+--checkout` and compile its C ABI shared library. Do not use `--remote`: builds
+must use the reviewed gitlink, even though main also includes RNS. Local core edits
+stop the update; do not discard them. Use `make docker-build` or `make docker-up` before creating the
 Docker build context. For direct Docker commands, run `make core-update` first.
 CI builds both images from the tested pinned revision. Change the gitlink
 explicitly when upgrading core, and keep the Go toolchains aligned.
