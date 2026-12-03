@@ -26,6 +26,7 @@ type Options struct {
 	LibraryPath string
 	Username    string
 	MuninnAddr  string
+	RNSConfig   string
 	Database    string
 	ChunkTTL    string
 	TURNAddr    string

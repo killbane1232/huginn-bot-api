@@ -32,6 +32,7 @@ func run(logger *slog.Logger) error {
 		LibraryPath: cfg.LibraryPath,
 		Username:    cfg.Username,
 		MuninnAddr:  cfg.MuninnAddr,
+		RNSConfig:   cfg.RNSConfig,
 		Database:    cfg.Database,
 		ChunkTTL:    cfg.ChunkTTL,
 		TURNAddr:    cfg.TURNAddr,

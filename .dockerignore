@@ -3,3 +3,8 @@
 .env
 build
 data
+rns
+**/*.rns
+*.db
+*.db-shm
+*.db-wal

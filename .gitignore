@@ -1,5 +1,7 @@
 /build/
 /data/
+/rns/
+*.rns/
 /.env
 *.db
 *.db-shm
