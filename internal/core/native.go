@@ -2,12 +2,14 @@ package core
 
 /*
 #cgo LDFLAGS: -ldl
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef long (*create_fn)(char*, char*, char*, char*, char*, char*, char*);
-typedef long (*create_with_peer_flag_fn)(char*, char*, char*, char*, char*, char*, char*, char*);
+typedef long (*create_with_config_fn)(char*, char*);
 typedef void (*destroy_fn)(long);
 typedef char* (*get_me_fn)(long);
 typedef char* (*get_peers_fn)(long);
@@ -26,8 +28,7 @@ typedef void (*free_string_fn)(char*);
 
 typedef struct {
 	void *library;
-	create_fn create;
-	create_with_peer_flag_fn create_with_peer_flag;
+	create_with_config_fn create_with_config;
 	destroy_fn destroy;
 	get_me_fn get_me;
 	get_peers_fn get_peers;
@@ -66,13 +67,14 @@ static huginn_api* api_open(const char *path, char **error) {
 		*error = strdup("out of memory");
 		return NULL;
 	}
-	api->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	// Go's runtime owns background threads even after messenger_destroy.
+	// Keep its image mapped when releasing a loader reference (Go issue 11100).
+	api->library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
 	if (api->library == NULL) {
 		api_fail(api, error, dlerror());
 		return NULL;
 	}
-	LOAD_SYMBOL(api, create, "messenger_create", create_fn, error);
-	LOAD_SYMBOL(api, create_with_peer_flag, "messenger_create_with_peer_flag", create_with_peer_flag_fn, error);
+	LOAD_SYMBOL(api, create_with_config, "messenger_create_with_config", create_with_config_fn, error);
 	LOAD_SYMBOL(api, destroy, "messenger_destroy", destroy_fn, error);
 	LOAD_SYMBOL(api, get_me, "messenger_get_me", get_me_fn, error);
 	LOAD_SYMBOL(api, get_peers, "messenger_get_peers", get_peers_fn, error);
@@ -97,11 +99,8 @@ static void api_close(huginn_api *api) {
 	free(api);
 }
 
-static long api_create(huginn_api *api, char *username, char *muninn, char *db, char *ttl, char *turn_addr, char *turn_user, char *turn_pass) {
-	return api->create(username, muninn, db, ttl, turn_addr, turn_user, turn_pass);
-}
-static long api_create_with_peer_flag(huginn_api *api, char *username, char *muninn, char *db, char *ttl, char *turn_addr, char *turn_user, char *turn_pass, char *peer_flag) {
-	return api->create_with_peer_flag(username, muninn, db, ttl, turn_addr, turn_user, turn_pass, peer_flag);
+static long api_create_with_config(huginn_api *api, char *config, char *db) {
+	return api->create_with_config(config, db);
 }
 static void api_destroy(huginn_api *api, long handle) { api->destroy(handle); }
 static char* api_get_me(huginn_api *api, long handle) { return api->get_me(handle); }
@@ -125,6 +124,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -137,6 +137,7 @@ type Native struct {
 	api    *C.huginn_api
 	handle C.long
 	closed bool
+	rns    bool
 }
 
 func Open(options Options) (*Native, error) {
@@ -145,6 +146,10 @@ func Open(options Options) (*Native, error) {
 	}
 	if options.Username == "" {
 		return nil, errors.New("HUGINN_USERNAME is required")
+	}
+	isRNS := strings.HasPrefix(options.MuninnAddr, "rns://")
+	if isRNS && options.RNSConfig == "" {
+		return nil, errors.New("RNS configuration file is required")
 	}
 
 	path := C.CString(options.LibraryPath)
@@ -156,18 +161,45 @@ func Open(options Options) (*Native, error) {
 		return nil, fmt.Errorf("load Huginn core: %s", C.GoString(loadError))
 	}
 
-	values := []string{options.Username, options.MuninnAddr, options.Database, options.ChunkTTL, options.TURNAddr, options.TURNUser, options.TURNPass, botPeerFlag}
-	cvalues := make([]*C.char, len(values))
-	for i, value := range values {
-		cvalues[i] = C.CString(value)
-		defer C.free(unsafe.Pointer(cvalues[i]))
+	// Replace remembered candidates explicitly for both transports, so an ENV
+	// change can switch RNS/HTTP without retaining incompatible saved servers.
+	type iceConfig struct {
+		URLs     []string `json:"turn_urls"`
+		Username string   `json:"turn_username"`
+		Password string   `json:"turn_password"`
 	}
-	handle := C.api_create_with_peer_flag(api, cvalues[0], cvalues[1], cvalues[2], cvalues[3], cvalues[4], cvalues[5], cvalues[6], cvalues[7])
+	config := struct {
+		Username  string               `json:"username"`
+		Muninn    string               `json:"muninn"`
+		Servers   []string             `json:"muninn_servers"`
+		RNSConfig string               `json:"rns_config"`
+		ChunkTTL  string               `json:"chunk_ttl"`
+		PeerFlag  string               `json:"peer_flag"`
+		ICE       map[string]iceConfig `json:"muninn_ice,omitempty"`
+	}{
+		Username: options.Username, Muninn: options.MuninnAddr,
+		Servers: []string{options.MuninnAddr}, RNSConfig: options.RNSConfig,
+		ChunkTTL: options.ChunkTTL, PeerFlag: botPeerFlag,
+	}
+	if !isRNS && options.TURNAddr != "" {
+		config.ICE = map[string]iceConfig{options.MuninnAddr: {
+			URLs: []string{options.TURNAddr}, Username: options.TURNUser, Password: options.TURNPass,
+		}}
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		C.api_close(api)
+		return nil, errors.New("encode core configuration")
+	}
+	value, database := C.CString(string(encoded)), C.CString(options.Database)
+	defer C.free(unsafe.Pointer(value))
+	defer C.free(unsafe.Pointer(database))
+	handle := C.api_create_with_config(api, value, database)
 	if handle < 0 {
 		C.api_close(api)
 		return nil, fmt.Errorf("create Huginn messenger: native error %d", int64(handle))
 	}
-	return &Native{api: api, handle: handle}, nil
+	return &Native{api: api, handle: handle, rns: isRNS}, nil
 }
 
 func (n *Native) Close() error {
@@ -214,7 +246,9 @@ func (n *Native) GetMe() (json.RawMessage, error) {
 }
 
 func (n *Native) GetPeers(query string) (json.RawMessage, error) {
-	if query == "" {
+	// RNS has no WebSocket presence feed. Query its directory for an empty
+	// search too, instead of returning the HTTP transport's cached peer list.
+	if query == "" && !n.rns {
 		return n.call(func() *C.char { return C.api_get_peers(n.api, n.handle) })
 	}
 	cquery := C.CString(query)

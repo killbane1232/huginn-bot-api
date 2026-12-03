@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.27.4-bookworm AS builder
 WORKDIR /src
 
-# Refresh the submodule before creating the build context (make docker-build,
-# make docker-up, or the CI workflow). Both target architectures use that source.
+# Initialize the pinned submodule before creating the build context. The vendored
+# RNS module is required by go.mod's local replacement during dependency download.
 COPY third_party/huginn-messenger/go.mod third_party/huginn-messenger/go.sum ./third_party/huginn-messenger/
+COPY third_party/huginn-messenger/third_party/reticulum-go ./third_party/huginn-messenger/third_party/reticulum-go
 RUN --mount=type=cache,target=/go/pkg/mod \
     cd third_party/huginn-messenger && go mod download
 

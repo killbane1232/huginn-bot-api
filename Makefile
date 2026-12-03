@@ -13,8 +13,8 @@ core-update:
 		exit 1; \
 	fi
 	git submodule sync --recursive -- "$(CORE_DIR)"
-	git -c "submodule.$(CORE_DIR).branch=main" submodule update --init --recursive --remote --checkout -- "$(CORE_DIR)"
-	@echo "Huginn core main: $$(git -C "$(CORE_DIR)" rev-parse HEAD)"
+	git submodule update --init --recursive --checkout -- "$(CORE_DIR)"
+	@echo "Pinned Huginn core: $$(git -C "$(CORE_DIR)" rev-parse HEAD)"
 
 core: core-update
 	mkdir -p build

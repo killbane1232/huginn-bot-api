@@ -1,3 +1,3 @@
 module github.com/killbane1232/huginn-bot-api
 
-go 1.25.0
+go 1.27.4
