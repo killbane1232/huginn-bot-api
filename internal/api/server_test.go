@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 )
 
 type fakeCore struct {
+	edit        *core.EditMessageRequest
+	markup      *core.InlineKeyboardMarkup
 	messageChat string
 	messageText string
 	messageTTL  int
@@ -26,6 +29,60 @@ type fakeCore struct {
 	retriedID   string
 	deletedID   string
 	err         error
+}
+
+func TestInlineKeyboardRequests(t *testing.T) {
+	for _, test := range []struct {
+		markup string
+		status int
+	}{
+		{`{"inline_keyboard":[[{"text":"Карта","callback_data":"map:2:9"}],[{"text":"Назад","callback_data":"back"}]]}`, http.StatusOK},
+		{`{"inline_keyboard":[[{"text":"x","callback_data":"` + strings.Repeat("я", 32) + `"}]]}`, http.StatusOK},
+		{`{"inline_keyboard":[[{"text":"x","callback_data":"` + strings.Repeat("я", 33) + `"}]]}`, http.StatusBadRequest},
+		{`{"inline_keyboard":[[{"text":"x","callback_data":""}]]}`, http.StatusBadRequest},
+		{`{"inline_keyboard":[[{"text":"","callback_data":"x"}]]}`, http.StatusBadRequest},
+		{`{"inline_keyboard":[[]]}`, http.StatusBadRequest},
+		{`{}`, http.StatusBadRequest},
+		{`{"inline_keyboard":[[{"text":"x","url":"https://example.com"}]]}`, http.StatusBadRequest},
+		{`{"inline_keyboard":[[{"text":"x","callback_data":"a","subkey":"b"}]]}`, http.StatusBadRequest},
+	} {
+		for _, withFile := range []bool{false, true} {
+			client := &fakeCore{}
+			var request *http.Request
+			if withFile {
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+				_ = writer.WriteField("chat_id", "peer:signature")
+				_ = writer.WriteField("caption", "Choose")
+				_ = writer.WriteField("reply_markup", test.markup)
+				file, err := writer.CreateFormFile("file", "map.txt")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = file.Write([]byte("map"))
+				_ = writer.Close()
+				request = httptest.NewRequest(http.MethodPost, "/api/v1/files", &body)
+				request.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				request = httptest.NewRequest(http.MethodPost, "/api/v1/messages", strings.NewReader(`{"chat_id":"peer:signature","text":"Choose","reply_markup":`+test.markup+`}`))
+			}
+			response := httptest.NewRecorder()
+			newTestServer(t, client).ServeHTTP(response, authorized(request))
+			if response.Code != test.status {
+				t.Fatalf("file=%v: status=%d, want=%d, body=%s", withFile, response.Code, test.status, response.Body.String())
+			}
+			if test.status == http.StatusOK {
+				if client.markup == nil || client.messageChat != "peer:signature" || client.messageText != "Choose" {
+					t.Fatal("markup not passed to native core")
+				}
+				if withFile && client.filePath == "" {
+					t.Fatal("attachment not passed to native core")
+				}
+			} else if client.markup != nil || client.filePath != "" {
+				t.Fatal("invalid keyboard reached native core")
+			}
+		}
+	}
 }
 
 func (f *fakeCore) Close() error { return nil }
@@ -228,4 +285,17 @@ func TestFileUploadUsesPrivatePersistentFile(t *testing.T) {
 	if info.Mode().Perm() != 0o640 {
 		t.Fatalf("permissions = %o, want 640", info.Mode().Perm())
 	}
+}
+
+func (f *fakeCore) SendWithMarkup(chatID, text string, files []string, ttl int, markup *core.InlineKeyboardMarkup) (json.RawMessage, error) {
+	f.markup = markup
+	if len(files) > 0 {
+		f.filePath = files[0]
+	}
+	return f.SendMessage(chatID, text, ttl)
+}
+
+func (f *fakeCore) EditMessage(req core.EditMessageRequest) (json.RawMessage, error) {
+	f.edit = &req
+	return json.RawMessage(`{"status":"ok","message_id":"m1","message":{"msg_id":"m1","revision":1}}`), f.err
 }

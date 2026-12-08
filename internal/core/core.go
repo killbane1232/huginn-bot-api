@@ -12,7 +12,9 @@ type Client interface {
 	GetPeers(query string) (json.RawMessage, error)
 	GetMessages(chatID string, limit, offset int) (json.RawMessage, error)
 	SendMessage(chatID, text string, ttlSeconds int) (json.RawMessage, error)
+	SendWithMarkup(chatID, text string, files []string, ttlSeconds int, markup *InlineKeyboardMarkup) (json.RawMessage, error)
 	SendFile(chatID, caption, path string, ttlSeconds int) (json.RawMessage, error)
+	EditMessage(request EditMessageRequest) (json.RawMessage, error)
 	RetryMessage(messageID string) (json.RawMessage, error)
 	DeleteFailedMessage(messageID string) (json.RawMessage, error)
 	GetUpdate(timeout time.Duration) (json.RawMessage, error)
@@ -32,4 +34,13 @@ type Options struct {
 	TURNAddr    string
 	TURNUser    string
 	TURNPass    string
+}
+
+type EditMessageRequest struct {
+	MessageID          string          `json:"message_id"`
+	ChatID             string          `json:"chat_id,omitempty"`
+	Text               *string         `json:"text,omitempty"`
+	ReplyMarkup        json.RawMessage `json:"reply_markup,omitempty"`
+	ExpectedRevision   *int64          `json:"expected_revision,omitempty"`
+	ExpectedRevisionID string          `json:"expected_revision_id,omitempty"`
 }

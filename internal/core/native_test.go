@@ -15,6 +15,69 @@ func TestBotPeerFlagIsAlwaysVeryThick(t *testing.T) {
 	}
 }
 
+func TestNativeInlineKeyboardPersistsAcrossRestart(t *testing.T) {
+	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
+	if library == "" {
+		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	options := Options{LibraryPath: library, Username: "keyboard-bot", MuninnAddr: srv.URL, Database: filepath.Join(t.TempDir(), "test.db"), ChunkTTL: "1w"}
+	client, err := Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{{Text: "Карта", CallbackData: "map:2:9"}}}}
+	path := filepath.Join(t.TempDir(), "map.txt")
+	if err := os.WriteFile(path, []byte("map"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, files := range [][]string{nil, {path}} {
+		if _, err := client.SendWithMarkup("unknown-recipient", "Choose", files, 120, keyboard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client, err = Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := client.GetMessages("unknown-recipient", 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages []struct {
+		ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup"`
+		SendError   string                `json:"send_error"`
+		Files       []json.RawMessage     `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &messages); err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("stored %d messages", len(messages))
+	}
+	attachments := 0
+	for _, message := range messages {
+		if message.ReplyMarkup == nil || message.ReplyMarkup.InlineKeyboard[0][0].CallbackData != "map:2:9" || message.SendError != "recipient not found" {
+			t.Fatal("native ABI lost keyboard")
+		}
+		attachments += len(message.Files)
+	}
+	if attachments != 1 {
+		t.Fatal("native ABI lost attachment")
+	}
+}
+
 func TestNativeSendAcceptsUnknownRecipientAndCommitsBeforeSuccess(t *testing.T) {
 	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
 	if library == "" {

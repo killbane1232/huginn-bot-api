@@ -61,6 +61,7 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/peers", s.authorize(http.HandlerFunc(s.getPeers)))
 	s.mux.Handle("GET /api/v1/messages", s.authorize(http.HandlerFunc(s.getMessages)))
 	s.mux.Handle("POST /api/v1/messages", s.authorize(http.HandlerFunc(s.sendMessage)))
+	s.mux.Handle("PATCH /api/v1/messages/{message_id}", s.authorize(http.HandlerFunc(s.editMessage)))
 	s.mux.Handle("POST /api/v1/messages/retry", s.authorize(http.HandlerFunc(s.retryMessage)))
 	s.mux.Handle("DELETE /api/v1/messages/failed/{message_id}", s.authorize(http.HandlerFunc(s.deleteFailedMessage)))
 	s.mux.Handle("POST /api/v1/files", s.authorize(http.HandlerFunc(s.sendFile)))
@@ -127,9 +128,10 @@ func (s *Server) getMessages(response http.ResponseWriter, request *http.Request
 }
 
 type sendMessageRequest struct {
-	ChatID     string `json:"chat_id"`
-	Text       string `json:"text"`
-	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	ReplyMarkup *core.InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ChatID      string                     `json:"chat_id"`
+	Text        string                     `json:"text"`
+	TTLSeconds  int                        `json:"ttl_seconds,omitempty"`
 }
 
 func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request) {
@@ -146,7 +148,17 @@ func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request
 		writeError(response, http.StatusBadRequest, "ttl_seconds must not be negative")
 		return
 	}
-	result, err := s.core.SendMessage(body.ChatID, body.Text, body.TTLSeconds)
+	if err := body.ReplyMarkup.Validate(); err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	var result json.RawMessage
+	var err error
+	if body.ReplyMarkup == nil {
+		result, err = s.core.SendMessage(body.ChatID, body.Text, body.TTLSeconds)
+	} else {
+		result, err = s.core.SendWithMarkup(body.ChatID, body.Text, nil, body.TTLSeconds, body.ReplyMarkup)
+	}
 	s.respondNative(response, result, err)
 }
 
@@ -166,6 +178,23 @@ func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
 		writeError(response, http.StatusBadRequest, "ttl_seconds must be a non-negative integer")
 		return
 	}
+	var markup *core.InlineKeyboardMarkup
+	if raw := request.FormValue("reply_markup"); raw != "" {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&markup); err != nil {
+			writeError(response, http.StatusBadRequest, "invalid reply_markup")
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			writeError(response, http.StatusBadRequest, "invalid reply_markup")
+			return
+		}
+		if err := markup.Validate(); err != nil {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	file, header, err := request.FormFile("file")
 	if err != nil {
 		writeError(response, http.StatusBadRequest, "file is required")
@@ -179,7 +208,13 @@ func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
 		writeError(response, http.StatusInternalServerError, "failed to store upload")
 		return
 	}
-	result, sendErr := s.core.SendFile(chatID, request.FormValue("caption"), path, ttl)
+	var result json.RawMessage
+	var sendErr error
+	if markup == nil {
+		result, sendErr = s.core.SendFile(chatID, request.FormValue("caption"), path, ttl)
+	} else {
+		result, sendErr = s.core.SendWithMarkup(chatID, request.FormValue("caption"), []string{path}, ttl, markup)
+	}
 	// A saved send_error is a successful local acceptance. Keep its attachment
 	// available for manual retry, including after the bot restarts.
 	if sendErr != nil {
@@ -365,4 +400,53 @@ func writeJSON(response http.ResponseWriter, status int, body json.RawMessage) {
 func writeError(response http.ResponseWriter, status int, message string) {
 	body, _ := json.Marshal(map[string]string{"error": message})
 	writeJSON(response, status, body)
+}
+
+func (s *Server) editMessage(response http.ResponseWriter, request *http.Request) {
+	var body core.EditMessageRequest
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	id := request.PathValue("message_id")
+	if strings.TrimSpace(id) == "" || (body.MessageID != "" && body.MessageID != id) || (body.Text == nil && len(body.ReplyMarkup) == 0) {
+		writeError(response, http.StatusBadRequest, "message_id and text or reply_markup are required")
+		return
+	}
+	body.MessageID = id
+	if body.ExpectedRevision != nil && *body.ExpectedRevision < 0 {
+		writeError(response, http.StatusBadRequest, "expected_revision must not be negative")
+		return
+	}
+	if len(body.ReplyMarkup) > 0 {
+		var markup *core.InlineKeyboardMarkup
+		decoder := json.NewDecoder(strings.NewReader(string(body.ReplyMarkup)))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&markup); err != nil {
+			writeError(response, http.StatusBadRequest, "invalid reply_markup")
+			return
+		}
+		if err := markup.Validate(); err != nil {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	result, err := s.core.EditMessage(body)
+	if err != nil {
+		switch err.Error() {
+		case "message was changed; reload its latest version":
+			writeError(response, http.StatusConflict, err.Error())
+			return
+		case "message not found":
+			writeError(response, http.StatusNotFound, err.Error())
+			return
+		case "only your own messages can be edited":
+			writeError(response, http.StatusForbidden, err.Error())
+			return
+		case "message belongs to another chat", "message text is empty":
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	s.respondNative(response, result, err)
 }
