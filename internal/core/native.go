@@ -15,6 +15,7 @@ typedef char* (*get_me_fn)(long);
 typedef char* (*get_peers_fn)(long);
 typedef char* (*search_peers_fn)(long, char*);
 typedef char* (*get_messages_paginated_fn)(long, char*, int, int);
+typedef char* (*send_message_json_fn)(long, char*);
 typedef char* (*send_message_fn)(long, char*, char*, int);
 typedef char* (*send_file_fn)(long, char*, char*, char*, int);
 typedef char* (*retry_message_fn)(long, char*);
@@ -35,6 +36,8 @@ typedef struct {
 	search_peers_fn search_peers;
 	get_messages_paginated_fn get_messages_paginated;
 	send_message_fn send_message;
+	send_message_json_fn send_message_json;
+	send_message_json_fn edit_message;
 	send_file_fn send_file;
 	retry_message_fn retry_message;
 	delete_failed_message_fn delete_failed_message;
@@ -80,6 +83,8 @@ static huginn_api* api_open(const char *path, char **error) {
 	LOAD_SYMBOL(api, get_peers, "messenger_get_peers", get_peers_fn, error);
 	LOAD_SYMBOL(api, search_peers, "messenger_search_peers", search_peers_fn, error);
 	LOAD_SYMBOL(api, get_messages_paginated, "messenger_get_messages_paginated", get_messages_paginated_fn, error);
+	LOAD_SYMBOL(api, edit_message, "messenger_edit_message", send_message_json_fn, error);
+	LOAD_SYMBOL(api, send_message_json, "messenger_send_message_json", send_message_json_fn, error);
 	LOAD_SYMBOL(api, send_message, "messenger_send_message", send_message_fn, error);
 	LOAD_SYMBOL(api, send_file, "messenger_send_file", send_file_fn, error);
 	LOAD_SYMBOL(api, retry_message, "messenger_retry_message", retry_message_fn, error);
@@ -107,6 +112,8 @@ static char* api_get_me(huginn_api *api, long handle) { return api->get_me(handl
 static char* api_get_peers(huginn_api *api, long handle) { return api->get_peers(handle); }
 static char* api_search_peers(huginn_api *api, long handle, char *query) { return api->search_peers(handle, query); }
 static char* api_get_messages_paginated(huginn_api *api, long handle, char *chat, int limit, int offset) { return api->get_messages_paginated(handle, chat, limit, offset); }
+static char* api_edit_message(huginn_api *api, long handle, char *request) { return api->edit_message(handle, request); }
+static char* api_send_message_json(huginn_api *api, long handle, char *request) { return api->send_message_json(handle, request); }
 static char* api_send_message(huginn_api *api, long handle, char *chat, char *text, int ttl) { return api->send_message(handle, chat, text, ttl); }
 static char* api_send_file(huginn_api *api, long handle, char *chat, char *caption, char *path, int ttl) { return api->send_file(handle, chat, caption, path, ttl); }
 static char* api_retry_message(huginn_api *api, long handle, char *message) { return api->retry_message(handle, message); }
@@ -329,4 +336,33 @@ func (n *Native) MarkRead(messageID string) (json.RawMessage, error) {
 	value := C.CString(messageID)
 	defer C.free(unsafe.Pointer(value))
 	return n.call(func() *C.char { return C.api_mark_read(n.api, n.handle, value) })
+}
+
+func (n *Native) SendWithMarkup(chatID, text string, files []string, ttlSeconds int, markup *InlineKeyboardMarkup) (json.RawMessage, error) {
+	if err := markup.Validate(); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(struct {
+		ChatID      string                `json:"chat_id"`
+		Text        string                `json:"text"`
+		Files       []string              `json:"files,omitempty"`
+		TTL         int                   `json:"ttl_seconds"`
+		ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	}{chatID, text, files, ttlSeconds, markup})
+	if err != nil {
+		return nil, err
+	}
+	request := C.CString(string(data))
+	defer C.free(unsafe.Pointer(request))
+	return n.call(func() *C.char { return C.api_send_message_json(n.api, n.handle, request) })
+}
+
+func (n *Native) EditMessage(req EditMessageRequest) (json.RawMessage, error) {
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	request := C.CString(string(data))
+	defer C.free(unsafe.Pointer(request))
+	return n.call(func() *C.char { return C.api_edit_message(n.api, n.handle, request) })
 }
