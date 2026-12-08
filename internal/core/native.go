@@ -339,16 +339,23 @@ func (n *Native) MarkRead(messageID string) (json.RawMessage, error) {
 }
 
 func (n *Native) SendWithMarkup(chatID, text string, files []string, ttlSeconds int, markup *InlineKeyboardMarkup) (json.RawMessage, error) {
-	if err := markup.Validate(); err != nil {
+	return n.SendWithOptions(chatID, text, files, ttlSeconds, MessageOptions{ReplyMarkup: markup})
+}
+
+func (n *Native) SendWithOptions(chatID, text string, files []string, ttlSeconds int, options MessageOptions) (json.RawMessage, error) {
+	if err := options.ReplyMarkup.Validate(); err != nil {
+		return nil, err
+	}
+	if err := options.ReplyParameters.Validate(); err != nil {
 		return nil, err
 	}
 	data, err := json.Marshal(struct {
-		ChatID      string                `json:"chat_id"`
-		Text        string                `json:"text"`
-		Files       []string              `json:"files,omitempty"`
-		TTL         int                   `json:"ttl_seconds"`
-		ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
-	}{chatID, text, files, ttlSeconds, markup})
+		ChatID string   `json:"chat_id"`
+		Text   string   `json:"text"`
+		Files  []string `json:"files,omitempty"`
+		TTL    int      `json:"ttl_seconds"`
+		MessageOptions
+	}{chatID, text, files, ttlSeconds, options})
 	if err != nil {
 		return nil, err
 	}

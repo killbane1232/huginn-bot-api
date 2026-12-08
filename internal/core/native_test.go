@@ -40,7 +40,7 @@ func TestNativeInlineKeyboardPersistsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, files := range [][]string{nil, {path}} {
-		if _, err := client.SendWithMarkup("unknown-recipient", "Choose", files, 120, keyboard); err != nil {
+		if _, err := client.SendWithOptions("unknown-recipient", "Choose", files, 120, MessageOptions{ReplyMarkup: keyboard, ReplyParameters: &ReplyParameters{MessageID: "original"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,9 +56,10 @@ func TestNativeInlineKeyboardPersistsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var messages []struct {
-		ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup"`
-		SendError   string                `json:"send_error"`
-		Files       []json.RawMessage     `json:"files"`
+		ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup"`
+		ReplyParameters *ReplyParameters      `json:"reply_parameters"`
+		SendError       string                `json:"send_error"`
+		Files           []json.RawMessage     `json:"files"`
 	}
 	if err := json.Unmarshal(raw, &messages); err != nil {
 		t.Fatal(err)
@@ -68,6 +69,9 @@ func TestNativeInlineKeyboardPersistsAcrossRestart(t *testing.T) {
 	}
 	attachments := 0
 	for _, message := range messages {
+		if message.ReplyParameters == nil || message.ReplyParameters.MessageID != "original" {
+			t.Fatal("native ABI lost reply reference")
+		}
 		if message.ReplyMarkup == nil || message.ReplyMarkup.InlineKeyboard[0][0].CallbackData != "map:2:9" || message.SendError != "recipient not found" {
 			t.Fatal("native ABI lost keyboard")
 		}
