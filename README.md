@@ -419,3 +419,22 @@ HUGINN_RNS_BOT="$PWD/build/huginn-bot-api" \
 HUGINN_CORE_TEST_LIBRARY="$PWD/build/libhuginn_messenger.so" \
   go test -v -count=1 -timeout 4m ./internal/api -run '^TestRNSBotAPIEndToEnd$'
 ```
+
+## Обычные ответы на сообщения
+
+Для любого текста (включая текстовые стикеры) `POST /api/v1/messages` принимает:
+
+```json
+{"chat_id":"peer:signature","text":"Ответ","reply_parameters":{"message_id":"original-message-id"}}
+```
+
+Для `POST /api/v1/files` тот же объект передаётся JSON-строкой в multipart-поле
+`reply_parameters`; подпись и `reply_markup` необязательны. Имена соответствуют
+[ReplyParameters Telegram](https://core.telegram.org/bots/api#replyparameters),
+но ID сообщения в Huginn — строка. Объект с пустым ID отклоняется с HTTP 400.
+Отсутствующее поле или `null` означает обычную отправку без ссылки.
+
+`reply_parameters.message_id` возвращается в сообщении результата отправки,
+истории и событиях `message` / `message_edited`. Ссылка сохраняется при retry и
+редактировании. Обычные ответы видимы отправителю; скрыты только callback.
+Для поддержки требуется ядро с общей отправкой reply и пересборка Bot API.

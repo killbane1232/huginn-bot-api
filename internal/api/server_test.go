@@ -21,6 +21,7 @@ import (
 type fakeCore struct {
 	edit        *core.EditMessageRequest
 	markup      *core.InlineKeyboardMarkup
+	reply       *core.ReplyParameters
 	messageChat string
 	messageText string
 	messageTTL  int
@@ -288,7 +289,12 @@ func TestFileUploadUsesPrivatePersistentFile(t *testing.T) {
 }
 
 func (f *fakeCore) SendWithMarkup(chatID, text string, files []string, ttl int, markup *core.InlineKeyboardMarkup) (json.RawMessage, error) {
-	f.markup = markup
+	return f.SendWithOptions(chatID, text, files, ttl, core.MessageOptions{ReplyMarkup: markup})
+}
+
+func (f *fakeCore) SendWithOptions(chatID, text string, files []string, ttl int, options core.MessageOptions) (json.RawMessage, error) {
+	f.markup = options.ReplyMarkup
+	f.reply = options.ReplyParameters
 	if len(files) > 0 {
 		f.filePath = files[0]
 	}

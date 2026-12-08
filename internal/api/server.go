@@ -128,10 +128,10 @@ func (s *Server) getMessages(response http.ResponseWriter, request *http.Request
 }
 
 type sendMessageRequest struct {
-	ReplyMarkup *core.InlineKeyboardMarkup `json:"reply_markup,omitempty"`
-	ChatID      string                     `json:"chat_id"`
-	Text        string                     `json:"text"`
-	TTLSeconds  int                        `json:"ttl_seconds,omitempty"`
+	core.MessageOptions
+	ChatID     string `json:"chat_id"`
+	Text       string `json:"text"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
 }
 
 func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request) {
@@ -152,12 +152,16 @@ func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request
 		writeError(response, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := body.ReplyParameters.Validate(); err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
 	var result json.RawMessage
 	var err error
-	if body.ReplyMarkup == nil {
+	if body.ReplyMarkup == nil && body.ReplyParameters == nil {
 		result, err = s.core.SendMessage(body.ChatID, body.Text, body.TTLSeconds)
 	} else {
-		result, err = s.core.SendWithMarkup(body.ChatID, body.Text, nil, body.TTLSeconds, body.ReplyMarkup)
+		result, err = s.core.SendWithOptions(body.ChatID, body.Text, nil, body.TTLSeconds, body.MessageOptions)
 	}
 	s.respondNative(response, result, err)
 }
@@ -195,6 +199,23 @@ func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	var reply *core.ReplyParameters
+	if raw := request.FormValue("reply_parameters"); raw != "" {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&reply); err != nil {
+			writeError(response, http.StatusBadRequest, "invalid reply_parameters")
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			writeError(response, http.StatusBadRequest, "invalid reply_parameters")
+			return
+		}
+		if err := reply.Validate(); err != nil {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	file, header, err := request.FormFile("file")
 	if err != nil {
 		writeError(response, http.StatusBadRequest, "file is required")
@@ -210,10 +231,10 @@ func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
 	}
 	var result json.RawMessage
 	var sendErr error
-	if markup == nil {
+	if markup == nil && reply == nil {
 		result, sendErr = s.core.SendFile(chatID, request.FormValue("caption"), path, ttl)
 	} else {
-		result, sendErr = s.core.SendWithMarkup(chatID, request.FormValue("caption"), []string{path}, ttl, markup)
+		result, sendErr = s.core.SendWithOptions(chatID, request.FormValue("caption"), []string{path}, ttl, core.MessageOptions{ReplyMarkup: markup, ReplyParameters: reply})
 	}
 	// A saved send_error is a successful local acceptance. Keep its attachment
 	// available for manual retry, including after the bot restarts.

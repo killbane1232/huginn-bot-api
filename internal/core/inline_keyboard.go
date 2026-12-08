@@ -16,6 +16,22 @@ type InlineKeyboardButton struct {
 	CallbackData string `json:"callback_data"`
 }
 
+type ReplyParameters struct {
+	MessageID string `json:"message_id"`
+}
+
+func (reply *ReplyParameters) Validate() error {
+	if reply != nil && (strings.TrimSpace(reply.MessageID) == "" || !utf8.ValidString(reply.MessageID)) {
+		return fmt.Errorf("reply_parameters.message_id is required")
+	}
+	return nil
+}
+
+type MessageOptions struct {
+	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
+}
+
 func (markup *InlineKeyboardMarkup) Validate() error {
 	if markup == nil {
 		return nil

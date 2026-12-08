@@ -13,6 +13,7 @@ type Client interface {
 	GetMessages(chatID string, limit, offset int) (json.RawMessage, error)
 	SendMessage(chatID, text string, ttlSeconds int) (json.RawMessage, error)
 	SendWithMarkup(chatID, text string, files []string, ttlSeconds int, markup *InlineKeyboardMarkup) (json.RawMessage, error)
+	SendWithOptions(chatID, text string, files []string, ttlSeconds int, options MessageOptions) (json.RawMessage, error)
 	SendFile(chatID, caption, path string, ttlSeconds int) (json.RawMessage, error)
 	EditMessage(request EditMessageRequest) (json.RawMessage, error)
 	RetryMessage(messageID string) (json.RawMessage, error)
