@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ type Server struct {
 	journal   *sql.DB
 	sendLocks [64]sync.Mutex
 	uploadsMu sync.RWMutex
+	consumers sync.Map // consumer name -> in-flight update operation
 	token     string
 	uploadDir string
 	logger    *slog.Logger
@@ -81,6 +83,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
 	s.mux.Handle("POST /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
 	s.mux.Handle("GET /api/v1/updates", s.authorize(http.HandlerFunc(s.getUpdate)))
+	s.mux.Handle("POST /api/v1/updates/ack", s.authorize(http.HandlerFunc(s.ackUpdate)))
+	s.mux.Handle("DELETE /api/v1/updates/consumers/{consumer}", s.authorize(http.HandlerFunc(s.unsubscribe)))
 	s.mux.Handle("GET /api/v1/groups", s.authorize(http.HandlerFunc(s.getGroups)))
 	s.mux.Handle("POST /api/v1/groups", s.authorize(http.HandlerFunc(s.createGroup)))
 	s.mux.Handle("POST /api/v1/groups/invitations", s.authorize(http.HandlerFunc(s.inviteToGroup)))
@@ -128,14 +132,32 @@ func (s *Server) getPeers(response http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) getMessages(response http.ResponseWriter, request *http.Request) {
-	chatID := request.URL.Query().Get("chat_id")
+	query, err := url.ParseQuery(request.URL.RawQuery)
+	if err != nil || len(query["before"]) > 1 || (query.Has("before") && query.Has("offset")) {
+		writeError(response, http.StatusBadRequest, "invalid history parameters")
+		return
+	}
+	chatID := query.Get("chat_id")
 	if !core.ValidID(chatID) {
 		writeError(response, http.StatusBadRequest, "chat_id is required")
 		return
 	}
-	limit, err := queryInt(request, "limit", 50, 1, 200)
+	maxLimit := 200
+	if query.Has("before") {
+		maxLimit = 500
+	}
+	limit, err := queryInt(request, "limit", 50, 1, maxLimit)
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	if query.Has("before") {
+		result, err := s.core.GetHistoryPage(chatID, limit, query.Get("before"))
+		if errors.Is(err, core.ErrHistoryCursor) {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.respondNative(response, result, err)
 		return
 	}
 	offset, err := queryInt(request, "offset", 0, 0, 1_000_000_000)
@@ -177,24 +199,6 @@ func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request
 		return
 	}
 	s.send(response, request, body, nil)
-}
-
-func (s *Server) getUpdate(response http.ResponseWriter, request *http.Request) {
-	timeoutSeconds, err := queryInt(request, "timeout", 25, 0, int(maxLongPoll/time.Second))
-	if err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
-		return
-	}
-	result, err := s.core.GetUpdate(time.Duration(timeoutSeconds) * time.Second)
-	if err != nil {
-		s.respondNative(response, nil, err)
-		return
-	}
-	if len(result) == 0 {
-		writeJSON(response, http.StatusOK, json.RawMessage(`{"event":null}`))
-		return
-	}
-	writeJSON(response, http.StatusOK, json.RawMessage(`{"event":`+string(result)+`}`))
 }
 
 func (s *Server) getGroups(response http.ResponseWriter, _ *http.Request) {
@@ -371,6 +375,14 @@ func (s *Server) editMessage(response http.ResponseWriter, request *http.Request
 	}
 	if body.ExpectedRevision != nil && *body.ExpectedRevision < 0 {
 		writeError(response, http.StatusBadRequest, "expected_revision must not be negative")
+		return
+	}
+	if body.ExpectedRevision == nil && body.ExpectedRevisionID != "" {
+		writeError(response, http.StatusBadRequest, "expected_revision_id requires expected_revision")
+		return
+	}
+	if body.ExpectedRevision != nil && *body.ExpectedRevision > 0 && body.ExpectedRevisionID == "" {
+		writeError(response, http.StatusBadRequest, "edited versions require expected_revision_id")
 		return
 	}
 	if len(body.ReplyMarkup) > 0 {

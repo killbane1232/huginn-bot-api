@@ -3,11 +3,12 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"github.com/killbane1232/huginn-bot-api/internal/core"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/killbane1232/huginn-bot-api/internal/core"
 )
 
 func TestEditValidationAndConflict(t *testing.T) {
@@ -16,6 +17,11 @@ func TestEditValidationAndConflict(t *testing.T) {
 		status            int
 	}{
 		{`{"text":"new","expected_revision":0}`, "", 200},
+		{`{"text":"new","expected_revision":0,"expected_revision_id":""}`, "", 200},
+		{`{"text":"new"}`, "", 200},
+		{`{"text":"x","expected_revision_id":"wrong"}`, "", 400},
+		{`{"text":"x","expected_revision":null,"expected_revision_id":"wrong"}`, "", 400},
+		{`{"text":"x","expected_revision":1}`, "", 400},
 		{`{"reply_markup":null}`, "", 200},
 		{`{"reply_markup":{"inline_keyboard":[]}}`, "", 200},
 		{`{}`, "", 400},
@@ -74,6 +80,7 @@ func TestNativeHTTPEditsSurviveRestart(t *testing.T) {
 		t.Fatalf("missing ID: %s", sent)
 	}
 	path := "/api/v1/messages/" + ack.ID
+	call("PATCH", path, `{"text":"wrong","expected_revision_id":"other"}`, 400)
 	first := call("PATCH", path, `{"text":"one","expected_revision":0}`, 200)
 	var edit struct {
 		Message struct {
@@ -86,8 +93,19 @@ func TestNativeHTTPEditsSurviveRestart(t *testing.T) {
 		t.Fatalf("invalid edit: %s", first)
 	}
 	call("PATCH", path, `{"text":"stale","expected_revision":0}`, 409)
+	call("PATCH", path, `{"text":"stale","expected_revision":1,"expected_revision_id":"other"}`, 409)
 	body, _ := json.Marshal(map[string]any{"text": "two", "reply_markup": nil, "expected_revision": 1, "expected_revision_id": edit.Message.RevisionID})
-	call("PATCH", path, string(body), 200)
+	status := make(chan int, 2)
+	for range 2 {
+		go func() {
+			r := httptest.NewRecorder()
+			server.ServeHTTP(r, authorized(httptest.NewRequest("PATCH", path, strings.NewReader(string(body)))))
+			status <- r.Code
+		}()
+	}
+	if a, b := <-status, <-status; !(a == 200 && b == 409 || a == 409 && b == 200) {
+		t.Fatalf("concurrent edit statuses %d and %d, want one success and one conflict", a, b)
+	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}

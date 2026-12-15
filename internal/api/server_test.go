@@ -26,6 +26,7 @@ type fakeCore struct {
 	messageText string
 	messageTTL  int
 	updateWait  time.Duration
+	lastUpdate  core.UpdateRequest
 	filePath    string
 	retriedID   string
 	deletedID   string
@@ -96,6 +97,9 @@ func (f *fakeCore) GetPeers(string) (json.RawMessage, error) {
 func (f *fakeCore) GetMessages(string, int, int) (json.RawMessage, error) {
 	return json.RawMessage(`[]`), f.err
 }
+func (f *fakeCore) GetHistoryPage(string, int, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"messages":[]}`), f.err
+}
 func (f *fakeCore) SendMessage(chatID, text string, ttl int) (json.RawMessage, error) {
 	f.messageChat, f.messageText, f.messageTTL = chatID, text, ttl
 	return json.RawMessage(`{"status":"ok","message_id":"m1"}`), f.err
@@ -115,6 +119,14 @@ func (f *fakeCore) DeleteFailedMessage(id string) (json.RawMessage, error) {
 func (f *fakeCore) GetUpdate(timeout time.Duration) (json.RawMessage, error) {
 	f.updateWait = timeout
 	return json.RawMessage(`{"type":"message","data":{"id":"m1"}}`), f.err
+}
+func (f *fakeCore) BotUpdate(req core.UpdateRequest) (core.Update, error) {
+	f.lastUpdate = req
+	if req.Action == "poll" {
+		data, err := f.GetUpdate(0)
+		return core.Update{ID: 1, Event: data}, err
+	}
+	return core.Update{Cursor: req.ID}, f.err
 }
 func (f *fakeCore) GetGroups() (json.RawMessage, error) {
 	return json.RawMessage(`[]`), f.err
@@ -234,8 +246,8 @@ func TestLongPollingWrapsEvent(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
-	if client.updateWait != 7*time.Second {
-		t.Fatalf("timeout = %s, want 7s", client.updateWait)
+	if client.lastUpdate.Action != "ack" || client.lastUpdate.ID != 1 || client.lastUpdate.Consumer != core.LegacyConsumer {
+		t.Fatal("legacy event was not acknowledged")
 	}
 	if got := response.Body.String(); got != "{\"event\":{\"type\":\"message\",\"data\":{\"id\":\"m1\"}}}\n" {
 		t.Fatalf("body = %s", got)
@@ -284,8 +296,9 @@ func TestFileUploadUsesPrivatePersistentFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
-		t.Fatalf("permissions = %o, want 640", info.Mode().Perm())
+	// A private process umask may additionally remove group read.
+	if perm := info.Mode().Perm(); perm != 0o640 && perm != 0o600 {
+		t.Fatalf("permissions = %o, want 640 or 600", perm)
 	}
 }
 
