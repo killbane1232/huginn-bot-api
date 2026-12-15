@@ -1,9 +1,9 @@
 # Huginn Bot API
 
-Самостоятельный headless HTTP-сервис для ботов в сети Huginn. Поддерживает
-HTTP/WebRTC и встроенный Go RNS с собственной доставкой Huginn поверх Reticulum. Сервис поднимает
-один экземпляр Go-ядра, хранит его идентичность и историю в SQLite и открывает
-авторизованный REST API для сообщений, файлов, событий, пиров и групп.
+HTTP-сервис для ботов в сети Huginn. К Muninn и пирам он подключается только
+через встроенный Go Reticulum (RNS). Боты обращаются к сервису через REST API
+с Bearer-токеном. Сервис поднимает один экземпляр Go-ядра, хранит идентичность
+и историю в SQLite и обслуживает сообщения, файлы, события, поиск пиров и группы.
 При каждом запуске ядро регистрирует Bot API как storage-пир `very_thick`; это
 значение зафиксировано в коде и не переопределяется environment-переменными или
 ранее сохранённой конфигурацией.
@@ -12,104 +12,87 @@ HTTP/WebRTC и встроенный Go RNS с собственной доста�
 на опубликованном коммите `main` с Go RNS. `make` и Docker используют этот
 же gitlink, без автоматического обновления до вершины `main` ядра. Адаптер
 `internal/core` загружает C ABI через `dlopen` и передаёт конфигурацию через
-`messenger_create_with_config` с явным `peer_flag` и списком Muninn. Это позволяет
-менять транспорт через ENV без сохранения несовместимых серверов из старой
-конфигурации. Используйте shared library из той же сборки.
+`messenger_create_with_config`. При каждом запуске адрес Muninn из окружения
+заменяет список серверов в базе. Используйте shared library из той же сборки.
 История, очередь доставки и состояния скачивания остаются в SQLite ядра.
 База `frontend.sqlite` со стикерами и кэшем Flutter для Bot API не требуется.
 
 ## Быстрый запуск
 
+Скопируйте адрес `rns://…` из журнала запуска Muninn. В `MUNINN_ADDR` после
+`rns://` должны быть ровно 32 шестнадцатеричные цифры. Для связи с сетью
+подготовьте конфигурацию интерфейсов Reticulum. В примере ниже `target_host`
+и `target_port` задают доступный TCP-узел RNS. Это может быть узел самого
+Muninn или промежуточный узел с маршрутом к нему.
+
+### Docker Compose
+
 ```bash
 git clone https://github.com/killbane1232/huginn-bot-api.git
 cd huginn-bot-api
 cp .env.example .env
-# задайте BOT_API_TOKEN, HUGINN_USERNAME и MUNINN_ADDR
+mkdir -p rns
+cp examples/rns-tcp.config rns/config
+# Укажите BOT_API_TOKEN, HUGINN_USERNAME и MUNINN_ADDR в .env.
+# Укажите target_host и target_port в rns/config.
 make docker-up
 ```
 
-При запуске контейнер исправляет владельца persistent volume `/app/data`, а
-затем запускает Bot API от непривилегированного пользователя `bot` с UID
-`10001`. Это позволяет повторно использовать volume, ранее созданный с
-владельцем `root`, без удаления базы и ключей.
+Команда `make docker-up` инициализирует закреплённый submodule и выполняет
+`docker compose up --build`. На хосте нужны Git, Make и Docker Compose.
+Ядро и Bot API компилируются внутри Docker для целевой архитектуры.
 
-`make docker-up` инициализирует закреплённый submodule и запускает `docker compose up --build`.
-На хосте нужны Git, Make и Docker Compose; ядро и Bot API компилируются внутри
-Docker для целевой архитектуры.
+По умолчанию Compose монтирует `./rns` в `/app/data/rns`. Reticulum пишет
+состояние рядом с конфигурацией. Внутри контейнера `127.0.0.1` указывает
+на сам контейнер. Для TCP-узла на хосте укажите `host.docker.internal`.
 
-Локальная сборка требует Go 1.27.4, C-компилятор, Linux, Git и Make:
+База и uploads сохраняются в volume `bot-data`. При запуске контейнер меняет
+владельца `/app/data` вместе с вложенным каталогом `rns` на пользователя
+`bot` с UID `10001`, затем запускает сервис от его имени. Выделите для бота
+отдельный каталог конфигурации.
+
+### Локальная сборка
+
+Понадобятся Go 1.27.4, C-компилятор, Linux, Git и Make.
 
 ```bash
 make all
-
-export BOT_API_TOKEN='replace-with-a-long-random-token'
-export HUGINN_USERNAME='weather-bot'
-export MUNINN_ADDR='https://your-muninn.example'
-./build/huginn-bot-api
-```
-
-По умолчанию сервис слушает `:8081` и хранит состояние в `data/`.
-Адрес Muninn обязателен в `MUNINN_ADDR` и имеет приоритет над ранее
-сохранённым адресом в базе ядра; при смене ENV перезапустите бот. Для production
-следует использовать HTTPS reverse proxy и не передавать токен в query string.
-
-## Подключение через RNS
-
-REST API и Bearer-токен остаются прежними. Между ботом, Muninn и пирами работает
-встроенный Go Reticulum; Python, отдельный `rnsd` и LXMF не требуются.
-`MUNINN_ADDR=rns://<32-hex-destination>` указывает на криптографический адрес
-сервиса Muninn. TCP host/port задают только вход в RNS-сеть.
-
-Для локального процесса:
-
-```bash
 mkdir -p data/rns
 cp examples/rns-tcp.config data/rns/config
-# Отредактируйте target_host и target_port в data/rns/config.
+# Укажите target_host и target_port в data/rns/config.
+export BOT_API_TOKEN='replace-with-a-long-random-token'
+export HUGINN_USERNAME='weather-bot'
 export MUNINN_ADDR='rns://<32-hex-destination>'
 export HUGINN_RNS_CONFIG="$PWD/data/rns/config"
-# BOT_API_TOKEN и HUGINN_USERNAME — как в обычном запуске.
 ./build/huginn-bot-api
 ```
 
-Без `HUGINN_RNS_CONFIG` используется `rns/config` рядом с `HUGINN_DB_PATH`.
-Файл должен существовать и быть доступен для чтения; каталог должен быть
-доступен для записи состояния Reticulum. Это конфигурационный файл RNS, а не
-JSON-конфигурация Flutter. Примеры: `examples/rns-tcp.config` и
-`examples/rns-auto.config`; секции интерфейсов можно объединить в одном файле.
+По умолчанию сервис слушает `:8081` и хранит состояние в `data/`. Для удалённых
+REST-клиентов используйте HTTPS reverse proxy. Передавайте токен в заголовке
+авторизации.
 
-Для Docker:
+## Конфигурация сети RNS
 
-```bash
-mkdir -p rns
-cp examples/rns-tcp.config rns/config
-# Отредактируйте TCP-узел и задайте MUNINN_ADDR=rns://... в .env.
-make core-update
-docker compose -f compose.yaml -f compose.rns.yaml up --build -d
-```
-
-Внутри контейнера `127.0.0.1` указывает на сам контейнер. Используйте адрес
-доступного TCP-узла; на Docker Desktop для Muninn на хосте подходит
-`host.docker.internal`. Overlay монтирует весь `./rns` в `/app/data/rns`, чтобы
-Reticulum сохранял своё состояние рядом с конфигом. База и uploads остаются
-в прежнем volume `bot-data`.
+Без `HUGINN_RNS_CONFIG` используется файл `rns/config` рядом с `HUGINN_DB_PATH`.
+Он должен существовать и быть доступен для чтения. Каталог должен быть доступен
+для записи состояния Reticulum. Можно объединить секции интерфейсов из
+`examples/rns-tcp.config` и `examples/rns-auto.config` в одном файле.
+Отдельные Python, `rnsd` и LXMF для работы сервиса не требуются.
 
 AutoInterface обнаруживает соседей в локальном сегменте. Для него запускайте
-бота непосредственно на хосте либо с host networking на Linux; обычная Docker
-bridge-сеть не предоставляет multicast-соседей хоста. Для внешней сети укажите
-TCP-интерфейс с маршрутом к тому же Muninn. Автоматический поиск по публичному
-каталогу реализован во Flutter; bot-api использует интерфейсы из RNS-конфига.
-TURN/STUN относятся к HTTP/WebRTC и не используются транспортом RNS.
+бота непосредственно на хосте либо с host networking на Linux. Обычная Docker
+bridge-сеть не предоставляет multicast-соседей хоста.
 
 ### Обновление и сохранность данных
 
-Существующий HTTP URL продолжает работать; обновление не переключает бота на
-RNS автоматически. При переходе меняйте адрес и интерфейсы, сохраняя прежний
-`HUGINN_DB_PATH`, uploads и volume. Аккаунт, история и группы остаются в
-`huginn.db`; RNS-identity сохраняется в `<HUGINN_DB_PATH>.rns/identity`.
-Сохраняйте этот каталог вместе с базой и RNS-конфигом: его удаление создаст
-новый сетевой RNS-адрес. `docker compose down -v` удаляет данные volume, поэтому
-для обычного обновления используйте `up --build -d`.
+Перед обновлением задайте адрес `rns://…` и подготовьте файл конфигурации.
+Если использовали дополнительный Compose-файл для RNS, теперь достаточно
+основного `compose.yaml`. Сохраните прежние `HUGINN_DB_PATH`, каталог `rns`,
+uploads и volume. Аккаунт, история и группы остаются в `huginn.db`.
+Сетевая идентичность хранится в `<HUGINN_DB_PATH>.rns/identity`. Сохраните
+этот каталог вместе с базой и конфигурацией. Его удаление создаст новый
+сетевой адрес. Для обычного обновления используйте `docker compose up --build -d`.
+Команда `docker compose down -v` удаляет данные volume.
 
 ## Авторизация
 
@@ -124,7 +107,7 @@ Authorization: Bearer <BOT_API_TOKEN>
 | Метод | Маршрут | Назначение |
 |---|---|---|
 | `GET` | `/api/v1/me` | Идентичность бота |
-| `GET` | `/api/v1/peers?q=` | Пиры или поиск пиров |
+| `GET` | `/api/v1/peers?q=` | Известные боту контакты и локальный поиск |
 | `GET` | `/api/v1/messages?chat_id=&limit=&offset=` | История чата |
 | `POST` | `/api/v1/messages` | Отправить текст |
 | `PATCH` | `/api/v1/messages/{message_id}` | Изменить своё сообщение по ID |
@@ -136,6 +119,16 @@ Authorization: Bearer <BOT_API_TOKEN>
 | `POST` | `/api/v1/groups` | Создать группу |
 | `POST` | `/api/v1/groups/invitations` | Пригласить участника |
 | `POST` | `/api/v1/messages/read` | Отметить сообщение прочитанным |
+
+В ядре с локальным поиском `GET /api/v1/me` возвращает имя бота `username`,
+адрес устройства RNS в полях `id` и `peer_id` и полный ключ аккаунта `peer_key`
+в формате `login:signature`. При переносе прежней базы поле `legacy_peer_id`
+содержит старый UUID устройства, пока ядро подтверждает тот же ключ аккаунта.
+Это поле предназначено только для переноса настроек.
+
+Список `/peers` у нового бота может быть пустым. Для первого сообщения
+запросите у собеседника полный ключ и передайте его в `chat_id`.
+Чтобы написать боту, используйте его `peer_key`. Для групп передавайте `uid`.
 
 Успешная отправка возвращает HTTP `200` и
 `{"status":"ok","message_id":"...","message":{...}}` после сохранения
@@ -162,7 +155,7 @@ HTTP `400`, ошибка авторизации — `401`.
 ```bash
 curl -H "Authorization: Bearer $BOT_API_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"chat_id":"peer-id-or-login:signature","text":"hello"}' \
+  -d '{"chat_id":"login:signature","text":"hello"}' \
   http://localhost:8081/api/v1/messages
 ```
 
@@ -231,7 +224,7 @@ Content-Type: application/json
 
 ```json
 {
-  "chat_id": "peer-id-or-login:signature",
+  "chat_id": "login:signature",
   "text": "🗺 Пещера · (2, 9)",
   "reply_markup": {
     "inline_keyboard": [
@@ -329,7 +322,7 @@ curl -X DELETE -H "Authorization: Bearer $BOT_API_TOKEN" \
 
 ```bash
 curl -H "Authorization: Bearer $BOT_API_TOKEN" \
-  -F chat_id='peer-id-or-login:signature' \
+  -F chat_id='login:signature' \
   -F caption='report' \
   -F file=@report.pdf \
   http://localhost:8081/api/v1/files
@@ -352,9 +345,9 @@ make test-native
 Исправления доставки попадут в следующую сборку Bot API после их включения
 в `main` ядра. `make test-native` обновляет и собирает ядро, затем запускает
 Go-тесты, включая проверку реального C ABI через `HUGINN_CORE_TEST_LIBRARY`.
-Нативные проверки покрывают HTTP-цикл сохранения ошибки, сохранность вложения
-после перезапуска, повтор без дубликатов и удаление с защитой сообщений,
-уже поставленных в очередь.
+Нативные проверки запускают ядро с изолированным конфигом RNS, проверяют
+сохранение ошибки, сохранность вложения после перезапуска и удаление
+неотправленного сообщения. Успешный повтор проверяется в сетевом тесте.
 
 ## Конфигурация
 
@@ -364,13 +357,11 @@ Go-тесты, включая проверку реального C ABI чере
 | `HUGINN_USERNAME` | обязательна |
 | `BOT_API_ADDR` | `:8081` |
 | `HUGINN_CORE_LIBRARY` | `build/libhuginn_messenger.so` |
-| `MUNINN_ADDR` | обязательна, URL с `http://` или `https://` |
+| `MUNINN_ADDR` | обязательна, `rns://` и 32 шестнадцатеричные цифры |
+| `HUGINN_RNS_CONFIG` | `rns/config` рядом с БД, в Compose `/app/data/rns/config` |
 | `HUGINN_DB_PATH` | `data/huginn.db` |
 | `HUGINN_CHUNK_TTL` | `1w` |
 | `BOT_API_UPLOAD_DIR` | `data/uploads` |
-| `HUGINN_TURN_ADDR` | пусто |
-| `HUGINN_TURN_USER` | пусто |
-| `HUGINN_TURN_PASS` | пусто |
 
 Если контейнер завершался с SQLite-ошибкой `unable to open database file (14)`,
 пересоберите и перезапустите его:
@@ -390,9 +381,10 @@ git diff --check
 ## Docker image
 
 GitHub Actions workflow `.github/workflows/docker-publish.yml` собирает закреплённое
-ядро, проверяет прежний HTTP-контракт и обмен текстом/файлом между двумя ботами
-через настоящий Go RNS Muninn. Тест также проверяет identity, историю и группы
-после перезапуска. Временный Muninn закреплён на опубликованном RNS-коммите.
+ядро, проверяет контракт REST API и обмен текстом и файлом между двумя ботами
+через настоящий Go RNS Muninn. Сетевой тест также проверяет приглашение в группу,
+повтор сохранённой отправки после вступления, защиту от дубликатов, сохранность
+идентичности, истории и групп после перезапуска. Версия тестового Muninn закреплена в CI.
 
 Docker-образы `linux/amd64` и `linux/arm64` собираются на соответствующих
 нативных runners. В PR выполняется сборка без публикации. После push в `main`

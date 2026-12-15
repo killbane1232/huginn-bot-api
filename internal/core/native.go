@@ -12,7 +12,6 @@ package core
 typedef long (*create_with_config_fn)(char*, char*);
 typedef void (*destroy_fn)(long);
 typedef char* (*get_me_fn)(long);
-typedef char* (*get_peers_fn)(long);
 typedef char* (*search_peers_fn)(long, char*);
 typedef char* (*get_messages_paginated_fn)(long, char*, int, int);
 typedef char* (*send_message_json_fn)(long, char*);
@@ -32,7 +31,6 @@ typedef struct {
 	create_with_config_fn create_with_config;
 	destroy_fn destroy;
 	get_me_fn get_me;
-	get_peers_fn get_peers;
 	search_peers_fn search_peers;
 	get_messages_paginated_fn get_messages_paginated;
 	send_message_fn send_message;
@@ -80,7 +78,6 @@ static huginn_api* api_open(const char *path, char **error) {
 	LOAD_SYMBOL(api, create_with_config, "messenger_create_with_config", create_with_config_fn, error);
 	LOAD_SYMBOL(api, destroy, "messenger_destroy", destroy_fn, error);
 	LOAD_SYMBOL(api, get_me, "messenger_get_me", get_me_fn, error);
-	LOAD_SYMBOL(api, get_peers, "messenger_get_peers", get_peers_fn, error);
 	LOAD_SYMBOL(api, search_peers, "messenger_search_peers", search_peers_fn, error);
 	LOAD_SYMBOL(api, get_messages_paginated, "messenger_get_messages_paginated", get_messages_paginated_fn, error);
 	LOAD_SYMBOL(api, edit_message, "messenger_edit_message", send_message_json_fn, error);
@@ -109,7 +106,6 @@ static long api_create_with_config(huginn_api *api, char *config, char *db) {
 }
 static void api_destroy(huginn_api *api, long handle) { api->destroy(handle); }
 static char* api_get_me(huginn_api *api, long handle) { return api->get_me(handle); }
-static char* api_get_peers(huginn_api *api, long handle) { return api->get_peers(handle); }
 static char* api_search_peers(huginn_api *api, long handle, char *query) { return api->search_peers(handle, query); }
 static char* api_get_messages_paginated(huginn_api *api, long handle, char *chat, int limit, int offset) { return api->get_messages_paginated(handle, chat, limit, offset); }
 static char* api_edit_message(huginn_api *api, long handle, char *request) { return api->edit_message(handle, request); }
@@ -131,10 +127,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
+
+	"github.com/killbane1232/huginn-bot-api/internal/config"
 )
 
 const botPeerFlag = "very_thick"
@@ -144,7 +141,6 @@ type Native struct {
 	api    *C.huginn_api
 	handle C.long
 	closed bool
-	rns    bool
 }
 
 func Open(options Options) (*Native, error) {
@@ -154,8 +150,11 @@ func Open(options Options) (*Native, error) {
 	if options.Username == "" {
 		return nil, errors.New("HUGINN_USERNAME is required")
 	}
-	isRNS := strings.HasPrefix(options.MuninnAddr, "rns://")
-	if isRNS && options.RNSConfig == "" {
+	address, err := config.MuninnAddress(options.MuninnAddr)
+	if err != nil {
+		return nil, err
+	}
+	if options.RNSConfig == "" {
 		return nil, errors.New("RNS configuration file is required")
 	}
 
@@ -168,32 +167,20 @@ func Open(options Options) (*Native, error) {
 		return nil, fmt.Errorf("load Huginn core: %s", C.GoString(loadError))
 	}
 
-	// Replace remembered candidates explicitly for both transports, so an ENV
-	// change can switch RNS/HTTP without retaining incompatible saved servers.
-	type iceConfig struct {
-		URLs     []string `json:"turn_urls"`
-		Username string   `json:"turn_username"`
-		Password string   `json:"turn_password"`
-	}
-	config := struct {
-		Username  string               `json:"username"`
-		Muninn    string               `json:"muninn"`
-		Servers   []string             `json:"muninn_servers"`
-		RNSConfig string               `json:"rns_config"`
-		ChunkTTL  string               `json:"chunk_ttl"`
-		PeerFlag  string               `json:"peer_flag"`
-		ICE       map[string]iceConfig `json:"muninn_ice,omitempty"`
+	// The configured RNS destination overrides all candidates saved in SQLite.
+	settings := struct {
+		Username  string   `json:"username"`
+		Muninn    string   `json:"muninn"`
+		Servers   []string `json:"muninn_servers"`
+		RNSConfig string   `json:"rns_config"`
+		ChunkTTL  string   `json:"chunk_ttl"`
+		PeerFlag  string   `json:"peer_flag"`
 	}{
-		Username: options.Username, Muninn: options.MuninnAddr,
-		Servers: []string{options.MuninnAddr}, RNSConfig: options.RNSConfig,
+		Username: options.Username, Muninn: address,
+		Servers: []string{address}, RNSConfig: options.RNSConfig,
 		ChunkTTL: options.ChunkTTL, PeerFlag: botPeerFlag,
 	}
-	if !isRNS && options.TURNAddr != "" {
-		config.ICE = map[string]iceConfig{options.MuninnAddr: {
-			URLs: []string{options.TURNAddr}, Username: options.TURNUser, Password: options.TURNPass,
-		}}
-	}
-	encoded, err := json.Marshal(config)
+	encoded, err := json.Marshal(settings)
 	if err != nil {
 		C.api_close(api)
 		return nil, errors.New("encode core configuration")
@@ -206,7 +193,7 @@ func Open(options Options) (*Native, error) {
 		C.api_close(api)
 		return nil, fmt.Errorf("create Huginn messenger: native error %d", int64(handle))
 	}
-	return &Native{api: api, handle: handle, rns: isRNS}, nil
+	return &Native{api: api, handle: handle}, nil
 }
 
 func (n *Native) Close() error {
@@ -253,11 +240,7 @@ func (n *Native) GetMe() (json.RawMessage, error) {
 }
 
 func (n *Native) GetPeers(query string) (json.RawMessage, error) {
-	// RNS has no WebSocket presence feed. Query its directory for an empty
-	// search too, instead of returning the HTTP transport's cached peer list.
-	if query == "" && !n.rns {
-		return n.call(func() *C.char { return C.api_get_peers(n.api, n.handle) })
-	}
+	// Use the same contact search for both filtered and unfiltered listings.
 	cquery := C.CString(query)
 	defer C.free(unsafe.Pointer(cquery))
 	return n.call(func() *C.char { return C.api_search_peers(n.api, n.handle, cquery) })

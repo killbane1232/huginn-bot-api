@@ -2,10 +2,6 @@ package api
 
 import (
 	"bytes"
-	"crypto/ecdh"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -15,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,42 +30,24 @@ type historyMessage struct {
 	} `json:"files"`
 }
 
+func offlineOptions(t *testing.T, library, username string) core.Options {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return core.Options{LibraryPath: library, Username: username, MuninnAddr: "rns://0123456789abcdef0123456789abcdef", RNSConfig: path, Database: filepath.Join(dir, "core.db"), ChunkTTL: "1w"}
+}
+
 func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
 	if library == "" {
 		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
 	}
-	encryption, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signing, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signature := base64.StdEncoding.EncodeToString(signing)
-	chatID := "recipient:" + signature
-	var available atomic.Bool
-	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
-		if r.URL.Path == "/api/v1/keys/recipient" && r.URL.Query().Get("signature") == signature && available.Load() {
-			// A known identity with no active endpoint is sufficient for queuing.
-			_ = json.NewEncoder(w).Encode([]map[string]any{{
-				"login": "recipient", "signature_key": signature,
-				"encryption_key": base64.StdEncoding.EncodeToString(encryption.PublicKey().Bytes()),
-			}})
-			return
-		}
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer directory.Close()
-
-	dir := t.TempDir()
-	options := core.Options{LibraryPath: library, Username: "test-bot", MuninnAddr: directory.URL, Database: filepath.Join(dir, "core.db"), ChunkTTL: "1w"}
+	const chatID = "unknown-recipient"
+	options := offlineOptions(t, library, "test-bot")
+	dir := filepath.Dir(options.Database)
 	var client *core.Native
 	var server http.Handler
 	open := func() {
@@ -189,32 +166,10 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	}
 	retryBody := `{"message_id":"` + failed.ID + `"}`
 	jsonRequest(http.MethodPost, "/api/v1/messages/retry", retryBody, http.StatusBadGateway)
-	available.Store(true)
-	if err := os.Rename(path, path+".unavailable"); err != nil {
-		t.Fatal(err)
-	}
-	jsonRequest(http.MethodPost, "/api/v1/messages/retry", retryBody, http.StatusBadGateway)
 	messages = history(chatID)
 	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != failed.SendError {
 		t.Fatal("unsuccessful retry lost or duplicated the message")
 	}
-	if err := os.Rename(path+".unavailable", path); err != nil {
-		t.Fatal(err)
-	}
-	raw = jsonRequest(http.MethodPost, "/api/v1/messages/retry", retryBody, http.StatusOK)
-	var result struct {
-		Status  string         `json:"status"`
-		Message historyMessage `json:"message"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "ok" || result.Message.ID != failed.ID || !result.Message.Timestamp.Equal(failed.Timestamp) || result.Message.SendError != "" || len(result.Message.Files) != 1 || result.Message.Files[0].TotalChunks == 0 {
-		t.Fatal("retry did not preserve message identity and queue the attachment")
-	}
-	jsonRequest(http.MethodPost, "/api/v1/messages/retry", retryBody, http.StatusBadGateway)
-	jsonRequest(http.MethodDelete, "/api/v1/messages/failed/"+failed.ID, "", http.StatusBadGateway)
-
 	jsonRequest(http.MethodPost, "/api/v1/messages", `{"chat_id":"missing","text":"delete this failure"}`, http.StatusOK)
 	toDelete := history("missing")
 	if len(toDelete) != 1 || toDelete[0].SendError == "" {
@@ -227,8 +182,8 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	}
 	jsonRequest(http.MethodPost, "/api/v1/messages/retry", `{"message_id":"`+toDelete[0].ID+`"}`, http.StatusBadGateway)
 	messages = history(chatID)
-	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != "" {
-		t.Fatal("successful retry did not survive restart without duplicates")
+	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != failed.SendError {
+		t.Fatal("failed retry did not survive restart without duplicates")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "frontend.sqlite")); !os.IsNotExist(err) {
 		t.Fatal("bot history unexpectedly depends on a frontend database")

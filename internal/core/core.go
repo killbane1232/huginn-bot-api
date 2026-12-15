@@ -32,9 +32,6 @@ type Options struct {
 	RNSConfig   string
 	Database    string
 	ChunkTTL    string
-	TURNAddr    string
-	TURNUser    string
-	TURNPass    string
 }
 
 type EditMessageRequest struct {

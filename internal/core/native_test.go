@@ -2,10 +2,9 @@ package core
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -15,20 +14,34 @@ func TestBotPeerFlagIsAlwaysVeryThick(t *testing.T) {
 	}
 }
 
+func TestOpenRequiresRNSBeforeLoadingLibrary(t *testing.T) {
+	opts := Options{LibraryPath: "unused", Username: "test-bot", MuninnAddr: "https://example.test", RNSConfig: "config"}
+	if _, err := Open(opts); err == nil || !strings.Contains(err.Error(), "MUNINN_ADDR") {
+		t.Fatal("expected invalid RNS destination")
+	}
+	opts.MuninnAddr = "rns://0123456789abcdef0123456789abcdef"
+	opts.RNSConfig = ""
+	if _, err := Open(opts); err == nil || !strings.Contains(err.Error(), "RNS configuration") {
+		t.Fatal("expected missing RNS configuration")
+	}
+}
+
+func offlineOptions(t *testing.T, library, username string) Options {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return Options{LibraryPath: library, Username: username, MuninnAddr: "rns://0123456789abcdef0123456789abcdef", RNSConfig: path, Database: filepath.Join(dir, "core.db"), ChunkTTL: "1w"}
+}
+
 func TestNativeInlineKeyboardPersistsAcrossRestart(t *testing.T) {
 	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
 	if library == "" {
 		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer srv.Close()
-	options := Options{LibraryPath: library, Username: "keyboard-bot", MuninnAddr: srv.URL, Database: filepath.Join(t.TempDir(), "test.db"), ChunkTTL: "1w"}
+	options := offlineOptions(t, library, "keyboard-bot")
 	client, err := Open(options)
 	if err != nil {
 		t.Fatal(err)
@@ -87,16 +100,7 @@ func TestNativeSendAcceptsUnknownRecipientAndCommitsBeforeSuccess(t *testing.T) 
 	if library == "" {
 		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`[]`))
-	}))
-	defer srv.Close()
-	client, err := Open(Options{LibraryPath: library, Username: "test-bot", MuninnAddr: srv.URL, Database: filepath.Join(t.TempDir(), "test.db"), ChunkTTL: "1w"})
+	client, err := Open(offlineOptions(t, library, "test-bot"))
 	if err != nil {
 		t.Fatal(err)
 	}

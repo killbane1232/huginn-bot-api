@@ -35,9 +35,6 @@ func run(logger *slog.Logger) error {
 		RNSConfig:   cfg.RNSConfig,
 		Database:    cfg.Database,
 		ChunkTTL:    cfg.ChunkTTL,
-		TURNAddr:    cfg.TURNAddr,
-		TURNUser:    cfg.TURNUser,
-		TURNPass:    cfg.TURNPass,
 	})
 	if err != nil {
 		return err

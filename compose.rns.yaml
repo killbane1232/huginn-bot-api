@@ -1,7 +1,0 @@
-services:
-  bot-api:
-    environment:
-      HUGINN_RNS_CONFIG: /app/data/rns/config
-    volumes:
-      # Mount the directory: Reticulum writes transport state beside the config.
-      - ./rns:/app/data/rns
