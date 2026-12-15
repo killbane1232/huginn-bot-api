@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -25,10 +26,84 @@ type historyMessage struct {
 	SendError  string    `json:"send_error"`
 	TTLSeconds int       `json:"ttl_seconds"`
 	Files      []struct {
+		ID          string `json:"file_id"`
 		Path        string `json:"file_path"`
 		Filename    string `json:"filename"`
 		TotalChunks int    `json:"total_chunks"`
 	} `json:"files"`
+}
+
+func TestNativeHTTPFileAndMessageTTL(t *testing.T) {
+	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
+	if library == "" {
+		t.Skip("set HUGINN_CORE_TEST_LIBRARY to a rebuilt core")
+	}
+	options := offlineOptions(t, library, "ttl-bot")
+	options.ChunkTTL = "1d"
+	client, err := core.Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server := openServer(t, client, t.TempDir())
+
+	// A local group has a known encryption key even without a directory.
+	// With no network peer, both copies stay available for inspection.
+	raw, err := client.CreateGroup("fixture")
+	var group struct {
+		UID string `json:"uid"`
+	}
+	if err != nil || json.Unmarshal(raw, &group) != nil || group.UID == "" {
+		t.Fatal("group creation failed")
+	}
+	dsn := url.URL{Scheme: "file", Path: options.Database, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkTTL := func(t *testing.T, id string, wantTTL, wantCount int) {
+		t.Helper()
+		for _, table := range []string{"chunks", "pending_chunks"} {
+			var total, matching int
+			query := "SELECT count(*), count(*) FILTER (WHERE ttl_seconds = ?) FROM " + table + " WHERE file_id = ?"
+			err := db.QueryRow(query, wantTTL, id).Scan(&total, &matching)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if total == 0 || matching != total {
+				t.Fatalf("%s: %d of %d chunks have TTL %d", table, matching, total, wantTTL)
+			}
+			if wantCount > 0 && total != wantCount {
+				t.Fatalf("%s: got %d chunks, want %d", table, total, wantCount)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name, field string
+		messageTTL  int
+	}{{"configured", "", 86400}, {"zero", "0", 86400}, {"explicit", "1234", 1234}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]string{"chat_id": group.UID, "caption": "fixture"}
+			if tc.field != "" {
+				fields["ttl_seconds"] = tc.field
+			}
+			request := fileRequest(t, "sample.bin", bytes.NewReader(make([]byte, 4096)), fields)
+			response := doRequest(t, server, request, "", http.StatusOK)
+			var receipt struct {
+				Message historyMessage `json:"message"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			msg := receipt.Message
+			if msg.ID == "" || msg.SendError != "" || len(msg.Files) != 1 || msg.Files[0].ID == "" || msg.Files[0].TotalChunks < 2 {
+				t.Fatal("expected a queued message and a multi-chunk attachment")
+			}
+			checkTTL(t, msg.ID, tc.messageTTL, 0)
+			checkTTL(t, msg.Files[0].ID, 31536000, msg.Files[0].TotalChunks)
+		})
+	}
 }
 
 func offlineOptions(t *testing.T, library, username string) core.Options {
