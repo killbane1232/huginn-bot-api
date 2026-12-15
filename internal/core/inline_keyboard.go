@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -20,8 +21,18 @@ type ReplyParameters struct {
 	MessageID string `json:"message_id"`
 }
 
+// ValidID rejects identifiers that are blank or would be truncated by C strings.
+func ValidID(id string) bool {
+	return strings.TrimSpace(id) != "" && !strings.ContainsRune(id, 0) && utf8.ValidString(id)
+}
+
+// ValidTTL keeps the same range for every client and native architecture.
+func ValidTTL(seconds int) bool {
+	return seconds >= 0 && seconds <= math.MaxInt32
+}
+
 func (reply *ReplyParameters) Validate() error {
-	if reply != nil && (strings.TrimSpace(reply.MessageID) == "" || !utf8.ValidString(reply.MessageID)) {
+	if reply != nil && !ValidID(reply.MessageID) {
 		return fmt.Errorf("reply_parameters.message_id is required")
 	}
 	return nil

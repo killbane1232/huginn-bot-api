@@ -277,7 +277,7 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		if err := writer.WriteField("chat_id", chatID); err != nil {
 			t.Fatal(err)
 		}
-		part, err := writer.CreateFormFile("file", "fixture.txt")
+		part, err := writer.CreateFormFile("file", "отчёт.txt")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -296,7 +296,7 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 	waitFor("RNS attachment delivery", func() bool {
 		for _, message := range history(bob, aliceKey) {
 			for _, file := range message.Files {
-				if data, err := os.ReadFile(file.Path); err == nil && bytes.Equal(data, payload) {
+				if data, err := os.ReadFile(file.Path); err == nil && bytes.Equal(data, payload) && file.Filename == "отчёт.txt" {
 					return true
 				}
 			}
@@ -340,6 +340,26 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		t.Fatal("expected one failed attachment before the group invitation")
 	}
 	failed := messages[0]
+	// Deleting another failed upload with the same name must not break retry.
+	uploadFile(alice, group.UID)
+	duplicates := history(alice, group.UID)
+	if len(duplicates) != 2 {
+		t.Fatal("expected independent failed attachments")
+	}
+	for _, duplicate := range duplicates {
+		if duplicate.ID == failed.ID {
+			continue
+		}
+		if len(duplicate.Files) != 1 || duplicate.Files[0].Path == failed.Files[0].Path {
+			t.Fatal("same named uploads unexpectedly share storage")
+		}
+		if status, _ := request(alice, http.MethodDelete, "/api/v1/messages/failed/"+duplicate.ID, nil, ""); status != http.StatusOK {
+			t.Fatal("failed to delete duplicate attachment")
+		}
+		if _, err := os.Stat(duplicate.Files[0].Path); !os.IsNotExist(err) {
+			t.Fatal("duplicate attachment left behind")
+		}
+	}
 	post(bob, "/api/v1/groups/invitations", map[string]string{"group_id": group.UID, "user_id": aliceKey})
 	waitFor("RNS group invitation", func() bool {
 		return json.Unmarshal(get(alice, "/api/v1/groups"), &groups) == nil && len(groups) == 1 && groups[0].UID == group.UID
@@ -367,7 +387,7 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(post(alice, "/api/v1/messages/retry", retry), &result); err != nil {
 		t.Fatal("invalid retry response")
 	}
-	if result.Status != "ok" || result.Message.ID != failed.ID || !result.Message.Timestamp.Equal(failed.Timestamp) || result.Message.SendError != "" || len(result.Message.Files) != 1 || result.Message.Files[0].TotalChunks == 0 {
+	if result.Status != "ok" || result.Message.ID != failed.ID || !result.Message.Timestamp.Equal(failed.Timestamp) || result.Message.SendError != "" || len(result.Message.Files) != 1 || result.Message.Files[0].TotalChunks == 0 || result.Message.Files[0].Filename != "отчёт.txt" {
 		t.Fatal("retry did not preserve message identity and queue the attachment")
 	}
 	if status, _ := request(alice, http.MethodPost, "/api/v1/messages/retry", bytes.NewReader(encoded), "application/json"); status != http.StatusBadGateway {

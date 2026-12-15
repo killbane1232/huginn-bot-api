@@ -69,3 +69,26 @@ func TestRNSConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkTTLValidation(t *testing.T) {
+	t.Setenv("BOT_API_TOKEN", "test")
+	t.Setenv("HUGINN_USERNAME", "bot")
+	t.Setenv("MUNINN_ADDR", "rns://0123456789abcdef0123456789abcdef")
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte("[reticulum]\n[interfaces]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HUGINN_RNS_CONFIG", path)
+	for _, ttl := range []string{"1d", "1W", "1m", ""} {
+		t.Setenv("HUGINN_CHUNK_TTL", ttl)
+		if _, err := FromEnvironment(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ttl := range []string{"1h", "1year", "  ", "2w"} {
+		t.Setenv("HUGINN_CHUNK_TTL", ttl)
+		if _, err := FromEnvironment(); err == nil || !strings.Contains(err.Error(), "HUGINN_CHUNK_TTL") {
+			t.Fatal("invalid configured TTL accepted")
+		}
+	}
+}

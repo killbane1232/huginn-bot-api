@@ -38,6 +38,9 @@ func FromEnvironment() (Config, error) {
 	if config.Username == "" {
 		return Config{}, errors.New("HUGINN_USERNAME is required")
 	}
+	if !ValidChunkTTL(config.ChunkTTL) {
+		return Config{}, errors.New("HUGINN_CHUNK_TTL must be 1d, 1w or 1m")
+	}
 	address, err := MuninnAddress(config.MuninnAddr)
 	if err != nil {
 		return Config{}, err
@@ -72,6 +75,15 @@ func MuninnAddress(raw string) (string, error) {
 		}
 	}
 	return "", errors.New("MUNINN_ADDR must be rns:// followed by a 32-digit hexadecimal destination hash")
+}
+
+// ValidChunkTTL matches the core's supported, case-insensitive duration presets.
+func ValidChunkTTL(raw string) bool {
+	switch strings.ToLower(raw) {
+	case "1d", "1w", "1m":
+		return true
+	}
+	return false
 }
 
 func value(name, fallback string) string {
