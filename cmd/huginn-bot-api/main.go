@@ -45,6 +45,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	defer handler.Close()
 	server := &http.Server{
 		Addr:              cfg.Address,
 		Handler:           handler,

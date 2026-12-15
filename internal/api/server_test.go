@@ -98,7 +98,7 @@ func (f *fakeCore) GetMessages(string, int, int) (json.RawMessage, error) {
 }
 func (f *fakeCore) SendMessage(chatID, text string, ttl int) (json.RawMessage, error) {
 	f.messageChat, f.messageText, f.messageTTL = chatID, text, ttl
-	return json.RawMessage(`{"status":"ok"}`), f.err
+	return json.RawMessage(`{"status":"ok","message_id":"m1"}`), f.err
 }
 func (f *fakeCore) SendFile(_, _, path string, _ int) (json.RawMessage, error) {
 	f.filePath = path
@@ -135,6 +135,7 @@ func newTestServer(t *testing.T, client core.Client) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = server.Close() })
 	return server
 }
 

@@ -26,6 +26,7 @@ type historyMessage struct {
 	TTLSeconds int       `json:"ttl_seconds"`
 	Files      []struct {
 		Path        string `json:"file_path"`
+		Filename    string `json:"filename"`
 		TotalChunks int    `json:"total_chunks"`
 	} `json:"files"`
 }
@@ -49,7 +50,7 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	options := offlineOptions(t, library, "test-bot")
 	dir := filepath.Dir(options.Database)
 	var client *core.Native
-	var server http.Handler
+	var server *Server
 	open := func() {
 		t.Helper()
 		var err error
@@ -63,6 +64,9 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 		}
 	}
 	defer func() {
+		if server != nil {
+			_ = server.Close()
+		}
 		if client != nil {
 			_ = client.Close()
 		}
@@ -72,6 +76,9 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 		t.Helper()
 		r := authorized(httptest.NewRequest(method, path, body))
 		r.Header.Set("Content-Type", contentType)
+		if path == "/api/v1/files" {
+			r.Header.Set("Idempotency-Key", "fixture-attachment")
+		}
 		response := httptest.NewRecorder()
 		server.ServeHTTP(response, r)
 		if response.Code != status {
@@ -94,6 +101,9 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	}
 	restart := func() {
 		t.Helper()
+		if err := server.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if err := client.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -105,12 +115,12 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	}
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
-	for name, value := range map[string]string{"chat_id": chatID, "caption": "saved attachment", "ttl_seconds": "1234"} {
+	for name, value := range map[string]string{"chat_id": chatID, "caption": "saved\x00attachment", "ttl_seconds": "1234"} {
 		if err := writer.WriteField(name, value); err != nil {
 			t.Fatal(err)
 		}
 	}
-	part, err := writer.CreateFormFile("file", "attachment.txt")
+	part, err := writer.CreateFormFile("file", "приложение")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,20 +130,35 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw := request(http.MethodPost, "/api/v1/files", body, writer.FormDataContentType(), http.StatusOK)
+	attachment := func(status int) []byte {
+		return request(http.MethodPost, "/api/v1/files", bytes.NewReader(body.Bytes()), writer.FormDataContentType(), status)
+	}
+	raw := attachment(http.StatusOK)
 	var accepted struct {
-		Status string `json:"status"`
+		Status    string `json:"status"`
+		Queued    *bool  `json:"queued"`
+		ID        string `json:"message_id"`
+		SendError string `json:"send_error"`
 	}
 	if err := json.Unmarshal(raw, &accepted); err != nil || accepted.Status != "ok" {
 		t.Fatal("unknown recipient was not accepted locally")
+	}
+	if accepted.Queued == nil || *accepted.Queued || accepted.SendError != "recipient not found" || accepted.ID == "" {
+		t.Fatal("the local receipt does not distinguish a failed upload from a queued message")
 	}
 	messages := history(chatID)
 	if len(messages) != 1 {
 		t.Fatal("accepted upload is missing from history")
 	}
 	failed := messages[0]
-	if failed.ID == "" || failed.ChatID != chatID || failed.Text != "saved attachment" || failed.SendError != "recipient not found" || failed.TTLSeconds != 1234 || len(failed.Files) != 1 || failed.Files[0].TotalChunks != 0 {
+	if failed.ID != accepted.ID {
+		t.Fatal("receipt and history disagree on the retry ID")
+	}
+	if failed.ID == "" || failed.ChatID != chatID || failed.Text != "saved\x00attachment" || failed.SendError != "recipient not found" || failed.TTLSeconds != 1234 || len(failed.Files) != 1 || failed.Files[0].TotalChunks != 0 {
 		t.Fatal("saved failure lost message fields or prematurely queued its attachment")
+	}
+	if failed.Files[0].Filename != "приложение" || filepath.Base(failed.Files[0].Path) != "приложение" {
+		t.Fatal("original filename lost")
 	}
 	gotEvent := false
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
@@ -156,6 +181,9 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 		t.Fatal("saved failure did not produce a message event")
 	}
 	restart()
+	if !bytes.Equal(attachment(http.StatusOK), raw) {
+		t.Fatal("idempotent submission after restart did not replay the acceptance")
+	}
 	messages = history(chatID)
 	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != failed.SendError || messages[0].TTLSeconds != 1234 {
 		t.Fatal("failure did not survive restart")
@@ -184,6 +212,23 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	messages = history(chatID)
 	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != failed.SendError {
 		t.Fatal("failed retry did not survive restart without duplicates")
+	}
+	jsonRequest(http.MethodDelete, "/api/v1/messages/failed/"+failed.ID, "", http.StatusOK)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("deleting an unrecoverable message left its attachment")
+	}
+	attachment(http.StatusGone)
+	if len(history(chatID)) != 0 {
+		t.Fatal("a replay recreated a deleted attachment")
+	}
+	for _, extra := range []string{"", `,"reply_parameters":{"message_id":"old"}`} {
+		response := jsonRequest(http.MethodPost, "/api/v1/messages", `{"chat_id":"missing","text":"a\u0000b","ttl_seconds":2147483647`+extra+"}", http.StatusOK)
+		var sent struct {
+			Message historyMessage `json:"message"`
+		}
+		if err := json.Unmarshal(response, &sent); err != nil || sent.Message.Text != "a\x00b" || sent.Message.TTLSeconds != 2147483647 {
+			t.Fatal("JSON send lost text or TTL")
+		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "frontend.sqlite")); !os.IsNotExist(err) {
 		t.Fatal("bot history unexpectedly depends on a frontend database")

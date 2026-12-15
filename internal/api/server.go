@@ -1,19 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/killbane1232/huginn-bot-api/internal/core"
@@ -21,12 +22,16 @@ import (
 
 const (
 	maxJSONBody   = 1 << 20
-	maxUploadBody = 64 << 20
+	maxFileBytes  = 64 << 20
+	maxUploadBody = maxFileBytes + (1 << 20)
 	maxLongPoll   = 30 * time.Second
 )
 
 type Server struct {
 	core      core.Client
+	journal   *sql.DB
+	sendLocks [64]sync.Mutex
+	uploadsMu sync.RWMutex
 	token     string
 	uploadDir string
 	logger    *slog.Logger
@@ -47,12 +52,20 @@ func New(client core.Client, token, uploadDir string, logger *slog.Logger) (*Ser
 		logger = slog.Default()
 	}
 	if err := os.MkdirAll(uploadDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create upload directory: %w", err)
+		return nil, errors.New("cannot create upload directory")
 	}
 
-	s := &Server{core: client, token: token, uploadDir: uploadDir, logger: logger, mux: http.NewServeMux()}
+	journal, err := openJournal(uploadDir)
+	if err != nil {
+		return nil, errors.New("cannot open the upload and idempotency journal")
+	}
+	s := &Server{journal: journal, core: client, token: token, uploadDir: uploadDir, logger: logger, mux: http.NewServeMux()}
 	s.routes()
 	return s, nil
+}
+
+func (s *Server) Close() error {
+	return s.journal.Close()
 }
 
 func (s *Server) routes() {
@@ -65,6 +78,8 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /api/v1/messages/retry", s.authorize(http.HandlerFunc(s.retryMessage)))
 	s.mux.Handle("DELETE /api/v1/messages/failed/{message_id}", s.authorize(http.HandlerFunc(s.deleteFailedMessage)))
 	s.mux.Handle("POST /api/v1/files", s.authorize(http.HandlerFunc(s.sendFile)))
+	s.mux.Handle("GET /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
+	s.mux.Handle("POST /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
 	s.mux.Handle("GET /api/v1/updates", s.authorize(http.HandlerFunc(s.getUpdate)))
 	s.mux.Handle("GET /api/v1/groups", s.authorize(http.HandlerFunc(s.getGroups)))
 	s.mux.Handle("POST /api/v1/groups", s.authorize(http.HandlerFunc(s.createGroup)))
@@ -103,13 +118,18 @@ func (s *Server) getMe(response http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) getPeers(response http.ResponseWriter, request *http.Request) {
-	result, err := s.core.GetPeers(request.URL.Query().Get("q"))
+	query := request.URL.Query().Get("q")
+	if strings.ContainsRune(query, 0) {
+		writeError(response, http.StatusBadRequest, "invalid query")
+		return
+	}
+	result, err := s.core.GetPeers(query)
 	s.respondNative(response, result, err)
 }
 
 func (s *Server) getMessages(response http.ResponseWriter, request *http.Request) {
 	chatID := request.URL.Query().Get("chat_id")
-	if chatID == "" {
+	if !core.ValidID(chatID) {
 		writeError(response, http.StatusBadRequest, "chat_id is required")
 		return
 	}
@@ -137,15 +157,15 @@ type sendMessageRequest struct {
 func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request) {
 	var body sendMessageRequest
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
-	if body.ChatID == "" || body.Text == "" {
+	if !core.ValidID(body.ChatID) || strings.TrimSpace(body.Text) == "" {
 		writeError(response, http.StatusBadRequest, "chat_id and text are required")
 		return
 	}
-	if body.TTLSeconds < 0 {
-		writeError(response, http.StatusBadRequest, "ttl_seconds must not be negative")
+	if !core.ValidTTL(body.TTLSeconds) {
+		writeError(response, http.StatusBadRequest, "ttl_seconds must be between 0 and 2147483647")
 		return
 	}
 	if err := body.ReplyMarkup.Validate(); err != nil {
@@ -156,116 +176,7 @@ func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request
 		writeError(response, http.StatusBadRequest, err.Error())
 		return
 	}
-	var result json.RawMessage
-	var err error
-	if body.ReplyMarkup == nil && body.ReplyParameters == nil {
-		result, err = s.core.SendMessage(body.ChatID, body.Text, body.TTLSeconds)
-	} else {
-		result, err = s.core.SendWithOptions(body.ChatID, body.Text, nil, body.TTLSeconds, body.MessageOptions)
-	}
-	s.respondNative(response, result, err)
-}
-
-func (s *Server) sendFile(response http.ResponseWriter, request *http.Request) {
-	request.Body = http.MaxBytesReader(response, request.Body, maxUploadBody)
-	if err := request.ParseMultipartForm(maxUploadBody); err != nil {
-		writeError(response, http.StatusBadRequest, "invalid multipart request")
-		return
-	}
-	chatID := request.FormValue("chat_id")
-	if chatID == "" {
-		writeError(response, http.StatusBadRequest, "chat_id is required")
-		return
-	}
-	ttl, err := formInt(request, "ttl_seconds", 0)
-	if err != nil || ttl < 0 {
-		writeError(response, http.StatusBadRequest, "ttl_seconds must be a non-negative integer")
-		return
-	}
-	var markup *core.InlineKeyboardMarkup
-	if raw := request.FormValue("reply_markup"); raw != "" {
-		decoder := json.NewDecoder(strings.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&markup); err != nil {
-			writeError(response, http.StatusBadRequest, "invalid reply_markup")
-			return
-		}
-		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			writeError(response, http.StatusBadRequest, "invalid reply_markup")
-			return
-		}
-		if err := markup.Validate(); err != nil {
-			writeError(response, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	var reply *core.ReplyParameters
-	if raw := request.FormValue("reply_parameters"); raw != "" {
-		decoder := json.NewDecoder(strings.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&reply); err != nil {
-			writeError(response, http.StatusBadRequest, "invalid reply_parameters")
-			return
-		}
-		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			writeError(response, http.StatusBadRequest, "invalid reply_parameters")
-			return
-		}
-		if err := reply.Validate(); err != nil {
-			writeError(response, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	file, header, err := request.FormFile("file")
-	if err != nil {
-		writeError(response, http.StatusBadRequest, "file is required")
-		return
-	}
-	defer file.Close()
-
-	path, err := s.storeUpload(file, header)
-	if err != nil {
-		s.logger.Error("store upload", "error", err)
-		writeError(response, http.StatusInternalServerError, "failed to store upload")
-		return
-	}
-	var result json.RawMessage
-	var sendErr error
-	if markup == nil && reply == nil {
-		result, sendErr = s.core.SendFile(chatID, request.FormValue("caption"), path, ttl)
-	} else {
-		result, sendErr = s.core.SendWithOptions(chatID, request.FormValue("caption"), []string{path}, ttl, core.MessageOptions{ReplyMarkup: markup, ReplyParameters: reply})
-	}
-	// A saved send_error is a successful local acceptance. Keep its attachment
-	// available for manual retry, including after the bot restarts.
-	if sendErr != nil {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.logger.Warn("remove failed upload", "error", err)
-		}
-	}
-	s.respondNative(response, result, sendErr)
-}
-
-func (s *Server) storeUpload(source multipart.File, header *multipart.FileHeader) (path string, err error) {
-	extension := filepath.Ext(filepath.Base(header.Filename))
-	target, err := os.CreateTemp(s.uploadDir, "upload-*"+extension)
-	if err != nil {
-		return "", err
-	}
-	path = target.Name()
-	defer func() {
-		if closeErr := target.Close(); err == nil && closeErr != nil {
-			err = closeErr
-		}
-		if err != nil {
-			_ = os.Remove(path)
-		}
-	}()
-	if err = target.Chmod(0o640); err != nil {
-		return "", err
-	}
-	_, err = io.Copy(target, source)
-	return path, err
+	s.send(response, request, body, nil)
 }
 
 func (s *Server) getUpdate(response http.ResponseWriter, request *http.Request) {
@@ -296,10 +207,10 @@ func (s *Server) createGroup(response http.ResponseWriter, request *http.Request
 		Name string `json:"name"`
 	}
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
-	if body.Name == "" {
+	if !core.ValidID(body.Name) {
 		writeError(response, http.StatusBadRequest, "name is required")
 		return
 	}
@@ -313,10 +224,10 @@ func (s *Server) inviteToGroup(response http.ResponseWriter, request *http.Reque
 		UserID  string `json:"user_id"`
 	}
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
-	if body.GroupID == "" || body.UserID == "" {
+	if !core.ValidID(body.GroupID) || !core.ValidID(body.UserID) {
 		writeError(response, http.StatusBadRequest, "group_id and user_id are required")
 		return
 	}
@@ -329,10 +240,10 @@ func (s *Server) retryMessage(response http.ResponseWriter, request *http.Reques
 		MessageID string `json:"message_id"`
 	}
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
-	if strings.TrimSpace(body.MessageID) == "" {
+	if !core.ValidID(body.MessageID) {
 		writeError(response, http.StatusBadRequest, "message_id is required")
 		return
 	}
@@ -342,11 +253,14 @@ func (s *Server) retryMessage(response http.ResponseWriter, request *http.Reques
 
 func (s *Server) deleteFailedMessage(response http.ResponseWriter, request *http.Request) {
 	messageID := request.PathValue("message_id")
-	if strings.TrimSpace(messageID) == "" {
+	if !core.ValidID(messageID) {
 		writeError(response, http.StatusBadRequest, "message_id is required")
 		return
 	}
 	result, err := s.core.DeleteFailedMessage(messageID)
+	if err == nil {
+		s.releaseUpload(messageID)
+	}
 	s.respondNative(response, result, err)
 }
 
@@ -355,10 +269,10 @@ func (s *Server) markRead(response http.ResponseWriter, request *http.Request) {
 		MessageID string `json:"message_id"`
 	}
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
-	if body.MessageID == "" {
+	if !core.ValidID(body.MessageID) {
 		writeError(response, http.StatusBadRequest, "message_id is required")
 		return
 	}
@@ -368,16 +282,32 @@ func (s *Server) markRead(response http.ResponseWriter, request *http.Request) {
 
 func (s *Server) respondNative(response http.ResponseWriter, result json.RawMessage, err error) {
 	if err != nil {
-		s.logger.Warn("Huginn core request failed", "error", err)
+		s.logger.Warn("Huginn core request failed")
 		writeError(response, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeJSON(response, http.StatusOK, result)
 }
 
+func writeBodyError(response http.ResponseWriter, err error, limit int64) {
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		writeError(response, http.StatusRequestEntityTooLarge, fmt.Sprintf("request exceeds %d bytes", limit))
+		return
+	}
+	writeError(response, http.StatusBadRequest, err.Error())
+}
+
 func decodeJSON(response http.ResponseWriter, request *http.Request, target any) error {
+	if request.ContentLength > maxJSONBody {
+		return &http.MaxBytesError{Limit: maxJSONBody}
+	}
 	request.Body = http.MaxBytesReader(response, request.Body, maxJSONBody)
-	decoder := json.NewDecoder(request.Body)
+	data, err := io.ReadAll(request.Body)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
@@ -426,15 +356,19 @@ func writeError(response http.ResponseWriter, status int, message string) {
 func (s *Server) editMessage(response http.ResponseWriter, request *http.Request) {
 	var body core.EditMessageRequest
 	if err := decodeJSON(response, request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
+		writeBodyError(response, err, maxJSONBody)
 		return
 	}
 	id := request.PathValue("message_id")
-	if strings.TrimSpace(id) == "" || (body.MessageID != "" && body.MessageID != id) || (body.Text == nil && len(body.ReplyMarkup) == 0) {
+	if !core.ValidID(id) || (body.ChatID != "" && !core.ValidID(body.ChatID)) || (body.MessageID != "" && body.MessageID != id) || (body.Text == nil && len(body.ReplyMarkup) == 0) {
 		writeError(response, http.StatusBadRequest, "message_id and text or reply_markup are required")
 		return
 	}
 	body.MessageID = id
+	if body.Text != nil && *body.Text != "" && strings.TrimSpace(*body.Text) == "" {
+		writeError(response, http.StatusBadRequest, "message text is empty")
+		return
+	}
 	if body.ExpectedRevision != nil && *body.ExpectedRevision < 0 {
 		writeError(response, http.StatusBadRequest, "expected_revision must not be negative")
 		return
