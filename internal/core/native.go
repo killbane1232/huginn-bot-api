@@ -31,6 +31,7 @@ typedef struct {
 	get_me_fn get_me;
 	search_peers_fn search_peers;
 	get_messages_paginated_fn get_messages_paginated;
+	send_message_json_fn get_history_page;
 	send_message_json_fn send_message_json;
 	send_message_json_fn edit_message;
 	retry_message_fn retry_message;
@@ -76,6 +77,7 @@ static huginn_api* api_open(const char *path, char **error) {
 	LOAD_SYMBOL(api, get_me, "messenger_get_me", get_me_fn, error);
 	LOAD_SYMBOL(api, search_peers, "messenger_search_peers", search_peers_fn, error);
 	LOAD_SYMBOL(api, get_messages_paginated, "messenger_get_messages_paginated", get_messages_paginated_fn, error);
+	LOAD_SYMBOL(api, get_history_page, "messenger_get_history_page", send_message_json_fn, error);
 	LOAD_SYMBOL(api, edit_message, "messenger_edit_message", send_message_json_fn, error);
 	LOAD_SYMBOL(api, send_message_json, "messenger_send_message_json", send_message_json_fn, error);
 	LOAD_SYMBOL(api, retry_message, "messenger_retry_message", retry_message_fn, error);
@@ -102,6 +104,7 @@ static void api_destroy(huginn_api *api, long handle) { api->destroy(handle); }
 static char* api_get_me(huginn_api *api, long handle) { return api->get_me(handle); }
 static char* api_search_peers(huginn_api *api, long handle, char *query) { return api->search_peers(handle, query); }
 static char* api_get_messages_paginated(huginn_api *api, long handle, char *chat, int limit, int offset) { return api->get_messages_paginated(handle, chat, limit, offset); }
+static char* api_get_history_page(huginn_api *api, long handle, char *request) { return api->get_history_page(handle, request); }
 static char* api_edit_message(huginn_api *api, long handle, char *request) { return api->edit_message(handle, request); }
 static char* api_send_message_json(huginn_api *api, long handle, char *request) { return api->send_message_json(handle, request); }
 static char* api_retry_message(huginn_api *api, long handle, char *message) { return api->retry_message(handle, message); }
@@ -223,8 +226,12 @@ func (n *Native) call(invoke func() *C.char) (json.RawMessage, error) {
 	}
 	var nativeError struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	if err := json.Unmarshal(data, &nativeError); err == nil && nativeError.Error != "" {
+		if nativeError.Code == "invalid_cursor" {
+			return nil, ErrHistoryCursor
+		}
 		return nil, errors.New(nativeError.Error)
 	}
 	return data, nil
@@ -247,6 +254,20 @@ func (n *Native) GetMessages(chatID string, limit, offset int) (json.RawMessage,
 	return n.call(func() *C.char {
 		return C.api_get_messages_paginated(n.api, n.handle, chat, C.int(limit), C.int(offset))
 	})
+}
+
+func (n *Native) GetHistoryPage(chatID string, limit int, before string) (json.RawMessage, error) {
+	data, err := json.Marshal(struct {
+		ChatID string `json:"chat_id"`
+		Limit  int    `json:"limit"`
+		Before string `json:"before,omitempty"`
+	}{chatID, limit, before})
+	if err != nil {
+		return nil, err
+	}
+	request := C.CString(string(data))
+	defer C.free(unsafe.Pointer(request))
+	return n.call(func() *C.char { return C.api_get_history_page(n.api, n.handle, request) })
 }
 
 // SendMessage acknowledges local persistence. Inspect message events or history

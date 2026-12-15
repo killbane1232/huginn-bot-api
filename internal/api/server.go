@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -128,14 +129,32 @@ func (s *Server) getPeers(response http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) getMessages(response http.ResponseWriter, request *http.Request) {
-	chatID := request.URL.Query().Get("chat_id")
+	query, err := url.ParseQuery(request.URL.RawQuery)
+	if err != nil || len(query["before"]) > 1 || (query.Has("before") && query.Has("offset")) {
+		writeError(response, http.StatusBadRequest, "invalid history parameters")
+		return
+	}
+	chatID := query.Get("chat_id")
 	if !core.ValidID(chatID) {
 		writeError(response, http.StatusBadRequest, "chat_id is required")
 		return
 	}
-	limit, err := queryInt(request, "limit", 50, 1, 200)
+	maxLimit := 200
+	if query.Has("before") {
+		maxLimit = 500
+	}
+	limit, err := queryInt(request, "limit", 50, 1, maxLimit)
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	if query.Has("before") {
+		result, err := s.core.GetHistoryPage(chatID, limit, query.Get("before"))
+		if errors.Is(err, core.ErrHistoryCursor) {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.respondNative(response, result, err)
 		return
 	}
 	offset, err := queryInt(request, "offset", 0, 0, 1_000_000_000)

@@ -96,6 +96,9 @@ func (f *fakeCore) GetPeers(string) (json.RawMessage, error) {
 func (f *fakeCore) GetMessages(string, int, int) (json.RawMessage, error) {
 	return json.RawMessage(`[]`), f.err
 }
+func (f *fakeCore) GetHistoryPage(string, int, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"messages":[]}`), f.err
+}
 func (f *fakeCore) SendMessage(chatID, text string, ttl int) (json.RawMessage, error) {
 	f.messageChat, f.messageText, f.messageTTL = chatID, text, ttl
 	return json.RawMessage(`{"status":"ok","message_id":"m1"}`), f.err
