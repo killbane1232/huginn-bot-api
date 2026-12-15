@@ -51,7 +51,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: killbane1232/muninn
-          ref: 1e4f4ee81d3016dc890ec599a58b725201c0e665
+          ref: 452e86e4508f7e0512970abbb531670530050a15
           path: build/muninn-source
 
       - name: Build the RNS Muninn integration fixture
