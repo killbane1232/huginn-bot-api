@@ -135,16 +135,25 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	}
 	raw := attachment(http.StatusOK)
 	var accepted struct {
-		Status string `json:"status"`
+		Status    string `json:"status"`
+		Queued    *bool  `json:"queued"`
+		ID        string `json:"message_id"`
+		SendError string `json:"send_error"`
 	}
 	if err := json.Unmarshal(raw, &accepted); err != nil || accepted.Status != "ok" {
 		t.Fatal("unknown recipient was not accepted locally")
+	}
+	if accepted.Queued == nil || *accepted.Queued || accepted.SendError != "recipient not found" || accepted.ID == "" {
+		t.Fatal("the local receipt does not distinguish a failed upload from a queued message")
 	}
 	messages := history(chatID)
 	if len(messages) != 1 {
 		t.Fatal("accepted upload is missing from history")
 	}
 	failed := messages[0]
+	if failed.ID != accepted.ID {
+		t.Fatal("receipt and history disagree on the retry ID")
+	}
 	if failed.ID == "" || failed.ChatID != chatID || failed.Text != "saved\x00attachment" || failed.SendError != "recipient not found" || failed.TTLSeconds != 1234 || len(failed.Files) != 1 || failed.Files[0].TotalChunks != 0 {
 		t.Fatal("saved failure lost message fields or prematurely queued its attachment")
 	}

@@ -136,6 +136,34 @@ func (s *Server) recordSend(key []byte, file *upload, result json.RawMessage) er
 	return tx.Commit()
 }
 
+// Bot API v1 status acknowledges local persistence. A saved failed attempt
+// has a retryable ID, but must never be mistaken for a queued delivery.
+func sendReceipt(raw json.RawMessage) json.RawMessage {
+	var receipt struct {
+		Status  string `json:"status"`
+		ID      string `json:"message_id"`
+		Message struct {
+			Reason string `json:"send_error"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(raw, &receipt) != nil || receipt.ID == "" ||
+		receipt.Message.Reason == "" || (receipt.Status != "failed" && receipt.Status != "ok") {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return raw
+	}
+	fields["status"] = json.RawMessage(`"ok"`)
+	fields["queued"] = json.RawMessage("false")
+	fields["send_error"], _ = json.Marshal(receipt.Message.Reason)
+	result, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return result
+}
+
 func (s *Server) send(w http.ResponseWriter, r *http.Request, body sendMessageRequest, file *upload) {
 	// Before submission an upload is just a private staging copy. Remove it
 	// on every rejected or replayed request.
@@ -179,6 +207,9 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, body sendMessageRe
 		s.uploadsMu.RLock()
 	}
 	result, err := s.core.SendWithOptions(body.ChatID, body.Text, paths, body.TTLSeconds, body.MessageOptions)
+	if err == nil {
+		result = sendReceipt(result)
+	}
 	if tracked {
 		if err == nil && s.recordSend(key, file, result) != nil {
 			// Returning a failed POST after acceptance invites duplicate sends.
