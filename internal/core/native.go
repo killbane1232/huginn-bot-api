@@ -17,7 +17,6 @@ typedef char* (*get_messages_paginated_fn)(long, char*, int, int);
 typedef char* (*send_message_json_fn)(long, char*);
 typedef char* (*retry_message_fn)(long, char*);
 typedef char* (*delete_failed_message_fn)(long, char*);
-typedef char* (*get_event_fn)(long, int);
 typedef char* (*get_groups_fn)(long);
 typedef char* (*create_group_fn)(long, char*);
 typedef char* (*invite_to_group_fn)(long, char*, char*);
@@ -36,7 +35,7 @@ typedef struct {
 	send_message_json_fn edit_message;
 	retry_message_fn retry_message;
 	delete_failed_message_fn delete_failed_message;
-	get_event_fn get_event;
+	send_message_json_fn bot_update;
 	get_groups_fn get_groups;
 	create_group_fn create_group;
 	invite_to_group_fn invite_to_group;
@@ -82,7 +81,7 @@ static huginn_api* api_open(const char *path, char **error) {
 	LOAD_SYMBOL(api, send_message_json, "messenger_send_message_json", send_message_json_fn, error);
 	LOAD_SYMBOL(api, retry_message, "messenger_retry_message", retry_message_fn, error);
 	LOAD_SYMBOL(api, delete_failed_message, "messenger_delete_failed_message", delete_failed_message_fn, error);
-	LOAD_SYMBOL(api, get_event, "messenger_get_event", get_event_fn, error);
+	LOAD_SYMBOL(api, bot_update, "messenger_bot_update", send_message_json_fn, error);
 	LOAD_SYMBOL(api, get_groups, "messenger_get_groups", get_groups_fn, error);
 	LOAD_SYMBOL(api, create_group, "messenger_create_group", create_group_fn, error);
 	LOAD_SYMBOL(api, invite_to_group, "messenger_invite_to_group", invite_to_group_fn, error);
@@ -109,7 +108,7 @@ static char* api_edit_message(huginn_api *api, long handle, char *request) { ret
 static char* api_send_message_json(huginn_api *api, long handle, char *request) { return api->send_message_json(handle, request); }
 static char* api_retry_message(huginn_api *api, long handle, char *message) { return api->retry_message(handle, message); }
 static char* api_delete_failed_message(huginn_api *api, long handle, char *message) { return api->delete_failed_message(handle, message); }
-static char* api_get_event(huginn_api *api, long handle, int timeout_ms) { return api->get_event(handle, timeout_ms); }
+static char* api_bot_update(huginn_api *api, long handle, char *request) { return api->bot_update(handle, request); }
 static char* api_get_groups(huginn_api *api, long handle) { return api->get_groups(handle); }
 static char* api_create_group(huginn_api *api, long handle, char *name) { return api->create_group(handle, name); }
 static char* api_invite_to_group(huginn_api *api, long handle, char *group, char *user) { return api->invite_to_group(handle, group, user); }
@@ -119,6 +118,7 @@ static void api_free_string(huginn_api *api, char *value) { api->free_string(val
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,16 +167,17 @@ func Open(options Options) (*Native, error) {
 
 	// The configured RNS destination overrides all candidates saved in SQLite.
 	settings := struct {
-		Username  string   `json:"username"`
-		Muninn    string   `json:"muninn"`
-		Servers   []string `json:"muninn_servers"`
-		RNSConfig string   `json:"rns_config"`
-		ChunkTTL  string   `json:"chunk_ttl"`
-		PeerFlag  string   `json:"peer_flag"`
+		Username   string   `json:"username"`
+		Muninn     string   `json:"muninn"`
+		Servers    []string `json:"muninn_servers"`
+		RNSConfig  string   `json:"rns_config"`
+		ChunkTTL   string   `json:"chunk_ttl"`
+		PeerFlag   string   `json:"peer_flag"`
+		BotUpdates bool     `json:"bot_updates"`
 	}{
 		Username: options.Username, Muninn: address,
 		Servers: []string{address}, RNSConfig: options.RNSConfig,
-		ChunkTTL: options.ChunkTTL, PeerFlag: botPeerFlag,
+		ChunkTTL: options.ChunkTTL, PeerFlag: botPeerFlag, BotUpdates: true,
 	}
 	encoded, err := json.Marshal(settings)
 	if err != nil {
@@ -231,6 +232,9 @@ func (n *Native) call(invoke func() *C.char) (json.RawMessage, error) {
 	if err := json.Unmarshal(data, &nativeError); err == nil && nativeError.Error != "" {
 		if nativeError.Code == "invalid_cursor" {
 			return nil, ErrHistoryCursor
+		}
+		if nativeError.Code == "update_cursor_conflict" {
+			return nil, ErrUpdateCursor
 		}
 		return nil, errors.New(nativeError.Error)
 	}
@@ -293,10 +297,33 @@ func (n *Native) DeleteFailedMessage(messageID string) (json.RawMessage, error) 
 	return n.call(func() *C.char { return C.api_delete_failed_message(n.api, n.handle, value) })
 }
 
+func (n *Native) BotUpdate(req UpdateRequest) (Update, error) {
+	data, err := json.Marshal(req)
+	if err != nil {
+		return Update{}, err
+	}
+	request := C.CString(string(data))
+	defer C.free(unsafe.Pointer(request))
+	raw, err := n.call(func() *C.char { return C.api_bot_update(n.api, n.handle, request) })
+	if err != nil {
+		return Update{}, err
+	}
+	var result Update
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return Update{}, errors.New("invalid update result")
+	}
+	return result, nil
+}
+
+// GetUpdate preserves the single-consumer Go adapter contract. HTTP delivery
+// uses PollUpdate and acknowledges only after a successful response.
 func (n *Native) GetUpdate(timeout time.Duration) (json.RawMessage, error) {
-	return n.call(func() *C.char {
-		return C.api_get_event(n.api, n.handle, C.int(timeout.Milliseconds()))
-	})
+	result, err := PollUpdate(context.Background(), n, LegacyConsumer, nil, timeout)
+	if err != nil || result.ID == 0 {
+		return nil, err
+	}
+	_, err = n.BotUpdate(UpdateRequest{Action: "ack", Consumer: LegacyConsumer, ID: result.ID})
+	return result.Event, err
 }
 
 func (n *Native) GetGroups() (json.RawMessage, error) {

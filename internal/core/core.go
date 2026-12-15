@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"errors"
-	"time"
 )
 
 var ErrHistoryCursor = errors.New("invalid history cursor")
@@ -22,7 +21,7 @@ type Client interface {
 	EditMessage(request EditMessageRequest) (json.RawMessage, error)
 	RetryMessage(messageID string) (json.RawMessage, error)
 	DeleteFailedMessage(messageID string) (json.RawMessage, error)
-	GetUpdate(timeout time.Duration) (json.RawMessage, error)
+	BotUpdate(UpdateRequest) (Update, error)
 	GetGroups() (json.RawMessage, error)
 	CreateGroup(name string) (json.RawMessage, error)
 	InviteToGroup(groupID, userID string) (json.RawMessage, error)

@@ -33,6 +33,7 @@ type Server struct {
 	journal   *sql.DB
 	sendLocks [64]sync.Mutex
 	uploadsMu sync.RWMutex
+	consumers sync.Map // consumer name -> in-flight update operation
 	token     string
 	uploadDir string
 	logger    *slog.Logger
@@ -82,6 +83,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
 	s.mux.Handle("POST /api/v1/files/cleanup", s.authorize(http.HandlerFunc(s.cleanupUploads)))
 	s.mux.Handle("GET /api/v1/updates", s.authorize(http.HandlerFunc(s.getUpdate)))
+	s.mux.Handle("POST /api/v1/updates/ack", s.authorize(http.HandlerFunc(s.ackUpdate)))
+	s.mux.Handle("DELETE /api/v1/updates/consumers/{consumer}", s.authorize(http.HandlerFunc(s.unsubscribe)))
 	s.mux.Handle("GET /api/v1/groups", s.authorize(http.HandlerFunc(s.getGroups)))
 	s.mux.Handle("POST /api/v1/groups", s.authorize(http.HandlerFunc(s.createGroup)))
 	s.mux.Handle("POST /api/v1/groups/invitations", s.authorize(http.HandlerFunc(s.inviteToGroup)))
@@ -196,24 +199,6 @@ func (s *Server) sendMessage(response http.ResponseWriter, request *http.Request
 		return
 	}
 	s.send(response, request, body, nil)
-}
-
-func (s *Server) getUpdate(response http.ResponseWriter, request *http.Request) {
-	timeoutSeconds, err := queryInt(request, "timeout", 25, 0, int(maxLongPoll/time.Second))
-	if err != nil {
-		writeError(response, http.StatusBadRequest, err.Error())
-		return
-	}
-	result, err := s.core.GetUpdate(time.Duration(timeoutSeconds) * time.Second)
-	if err != nil {
-		s.respondNative(response, nil, err)
-		return
-	}
-	if len(result) == 0 {
-		writeJSON(response, http.StatusOK, json.RawMessage(`{"event":null}`))
-		return
-	}
-	writeJSON(response, http.StatusOK, json.RawMessage(`{"event":`+string(result)+`}`))
 }
 
 func (s *Server) getGroups(response http.ResponseWriter, _ *http.Request) {
