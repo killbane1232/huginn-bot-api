@@ -274,7 +274,7 @@ func (n *Native) GetHistoryPage(chatID string, limit int, before string) (json.R
 	return n.call(func() *C.char { return C.api_get_history_page(n.api, n.handle, request) })
 }
 
-// SendMessage acknowledges local persistence. Inspect message events or history
+// SendMessage acknowledges local persistence. Inspect the receipt or history
 // for send_error before assuming that the message has entered the delivery queue.
 func (n *Native) SendMessage(chatID, text string, ttlSeconds int) (json.RawMessage, error) {
 	return n.SendWithOptions(chatID, text, nil, ttlSeconds, MessageOptions{})
@@ -316,7 +316,7 @@ func (n *Native) BotUpdate(req UpdateRequest) (Update, error) {
 }
 
 // GetUpdate preserves the single-consumer Go adapter contract. HTTP delivery
-// uses PollUpdate and acknowledges only after a successful response.
+// uses PollUpdate and acknowledges visible events after a successful response.
 func (n *Native) GetUpdate(timeout time.Duration) (json.RawMessage, error) {
 	result, err := PollUpdate(context.Background(), n, LegacyConsumer, nil, timeout)
 	if err != nil || result.ID == 0 {
