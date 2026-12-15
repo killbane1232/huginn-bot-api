@@ -14,15 +14,23 @@ var ErrUpdateCursor = errors.New("update cursor conflict")
 
 type UpdateRequest struct {
 	Action   string `json:"action"`
-	Consumer string `json:"consumer"`
+	Consumer string `json:"consumer,omitempty"`
 	Cursor   *int64 `json:"cursor,omitempty"`
 	ID       int64  `json:"update_id,omitempty"`
 }
 
 type Update struct {
-	Cursor int64           `json:"cursor"`
-	ID     int64           `json:"update_id,omitempty"`
-	Event  json.RawMessage `json:"event"`
+	Cursor int64            `json:"cursor"`
+	ID     int64            `json:"update_id,omitempty"`
+	Event  json.RawMessage  `json:"event"`
+	Status *TransportStatus `json:"status,omitempty"`
+}
+
+// TransportStatus is a local snapshot, independent of all event subscriptions.
+type TransportStatus struct {
+	Connected     bool   `json:"connected"`
+	QueueDepth    int64  `json:"queue_depth"`
+	LastPollAgeMS *int64 `json:"last_poll_age_ms"`
 }
 
 // PollUpdate never consumes the event. Waiting in Go between nonblocking

@@ -49,12 +49,17 @@ func FromEnvironment() (Config, error) {
 	if config.RNSConfig == "" {
 		config.RNSConfig = filepath.Join(filepath.Dir(config.Database), "rns", "config")
 	}
+	// Opening a FIFO for reading could block startup before file.Stat runs.
+	info, err := os.Stat(config.RNSConfig)
+	if err != nil || !info.Mode().IsRegular() {
+		return Config{}, errors.New("HUGINN_RNS_CONFIG must name a regular RNS configuration file")
+	}
 	file, err := os.Open(config.RNSConfig)
 	if err != nil {
 		return Config{}, errors.New("HUGINN_RNS_CONFIG must name a readable RNS configuration file")
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	info, err = file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return Config{}, errors.New("HUGINN_RNS_CONFIG must name a regular RNS configuration file")
 	}
