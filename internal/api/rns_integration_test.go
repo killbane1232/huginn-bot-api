@@ -10,7 +10,6 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -174,8 +173,9 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		return base, stop
 	}
 	type account struct {
-		ID     string `json:"id"`
-		PeerID string `json:"peer_id"`
+		ID      string `json:"id"`
+		PeerID  string `json:"peer_id"`
+		PeerKey string `json:"peer_key"`
 	}
 	identity := func(base string) account {
 		t.Helper()
@@ -185,36 +185,54 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		}
 		return me
 	}
-	alice, _ := startBot("alice", port())
+	alicePort := port()
+	alice, stopAlice := startBot("alice", alicePort)
 	bobPort := port()
 	bob, stopBob := startBot("bob", bobPort)
 	aliceID, bobID := identity(alice), identity(bob)
-	contacts := make(map[string]string)
-	for base, remote := range map[string]string{alice: bobID.PeerID, bob: aliceID.PeerID} {
+	// Registration is observed through the connection event. Listing contacts
+	// cannot discover a new RNS identity on cores with local-only search.
+	for _, base := range []string{alice, bob} {
 		waitFor("authenticated RNS peer registration", func() bool {
-			var peers []struct {
-				ID        string `json:"id"`
-				Login     string `json:"login"`
-				Signature string `json:"signature_key"`
-				Flag      string `json:"peer_flag"`
+			var update struct {
+				Event struct {
+					Type string `json:"type"`
+					Data struct {
+						State string `json:"state"`
+					} `json:"data"`
+				} `json:"event"`
 			}
-			status, raw := request(base, http.MethodGet, "/api/v1/peers", nil, "")
-			if status != http.StatusOK || json.Unmarshal(raw, &peers) != nil {
-				return false
-			}
-			for _, peer := range peers {
-				if peer.ID == remote {
-					if peer.Flag != "very_thick" {
-						t.Fatal("bot registered with an incorrect storage role")
-					}
-					contacts[base] = peer.Login + ":" + peer.Signature
-					return true
-				}
-			}
-			return false
+			status, raw := request(base, http.MethodGet, "/api/v1/updates?timeout=1", nil, "")
+			return status == http.StatusOK && json.Unmarshal(raw, &update) == nil && update.Event.Type == "muninn_connection" && update.Event.Data.State == "connected"
 		})
 	}
-	aliceKey, bobKey := contacts[bob], contacts[alice]
+	peerKey := func(me account, other string) string {
+		t.Helper()
+		if me.PeerKey != "" {
+			return me.PeerKey
+		}
+		// The pinned API predating peer_key exposes registered peers via /peers.
+		var peers []struct {
+			ID        string `json:"id"`
+			Login     string `json:"login"`
+			Signature string `json:"signature_key"`
+			Flag      string `json:"peer_flag"`
+		}
+		if err := json.Unmarshal(get(other, "/api/v1/peers"), &peers); err != nil {
+			t.Fatal("invalid peer listing")
+		}
+		for _, peer := range peers {
+			if peer.ID == me.PeerID {
+				if peer.Flag != "very_thick" {
+					t.Fatal("bot registered with an incorrect storage role")
+				}
+				return peer.Login + ":" + peer.Signature
+			}
+		}
+		t.Fatal("missing peer key")
+		return ""
+	}
+	aliceKey, bobKey := peerKey(aliceID, bob), peerKey(bobID, alice)
 	post := func(base, path string, value any) []byte {
 		t.Helper()
 		encoded, err := json.Marshal(value)
@@ -244,20 +262,37 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		}
 		return false
 	})
+	var contacts []struct {
+		Login     string `json:"login"`
+		Signature string `json:"signature_key"`
+	}
+	if err := json.Unmarshal(get(alice, "/api/v1/peers?q=bob"), &contacts); err != nil || len(contacts) != 1 || contacts[0].Login+":"+contacts[0].Signature != bobKey {
+		t.Fatal("resolved RNS peer not found in contacts")
+	}
 	payload := []byte("RNS file fixture")
-	var upload bytes.Buffer
-	writer := multipart.NewWriter(&upload)
-	_ = writer.WriteField("chat_id", bobKey)
-	part, err := writer.CreateFormFile("file", "fixture.txt")
-	if err != nil {
-		t.Fatal(err)
+	uploadFile := func(base, chatID string) {
+		t.Helper()
+		var upload bytes.Buffer
+		writer := multipart.NewWriter(&upload)
+		if err := writer.WriteField("chat_id", chatID); err != nil {
+			t.Fatal(err)
+		}
+		part, err := writer.CreateFormFile("file", "fixture.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		status, _ := request(base, http.MethodPost, "/api/v1/files", &upload, writer.FormDataContentType())
+		if status != http.StatusOK {
+			t.Fatalf("file upload returned status %d", status)
+		}
 	}
-	_, _ = part.Write(payload)
-	_ = writer.Close()
-	status, _ := request(alice, http.MethodPost, "/api/v1/files", &upload, writer.FormDataContentType())
-	if status != http.StatusOK {
-		t.Fatalf("file upload returned status %d", status)
-	}
+	uploadFile(alice, bobKey)
 	waitFor("RNS attachment delivery", func() bool {
 		for _, message := range history(bob, aliceKey) {
 			for _, file := range message.Files {
@@ -275,7 +310,7 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		t.Fatal("RNS group creation failed")
 	}
 	stopBob()
-	bob, stopBob = startBot("bob", bobPort)
+	bob, _ = startBot("bob", bobPort)
 	if identity(bob) != bobID {
 		t.Fatal("RNS identity changed after restart")
 	}
@@ -297,24 +332,54 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		}
 		return false
 	})
-	// An explicit HTTP address must replace saved RNS candidates without losing
-	// history or groups. A legacy single-address constructor would mix both.
-	stopBob()
-	httpMuninn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer httpMuninn.Close()
-	destination = httpMuninn.URL
-	bob, _ = startBot("bob", bobPort)
-	if len(history(bob, aliceKey)) != 3 {
-		t.Fatal("transport switch lost message history")
+	// A group is unknown locally until its invitation arrives. This exercises
+	// failed file retries with a real recipient becoming available over RNS.
+	uploadFile(alice, group.UID)
+	messages := history(alice, group.UID)
+	if len(messages) != 1 || messages[0].SendError == "" || len(messages[0].Files) != 1 {
+		t.Fatal("expected one failed attachment before the group invitation")
 	}
-	if err := json.Unmarshal(get(bob, "/api/v1/groups"), &groups); err != nil || len(groups) != 1 || groups[0].UID != group.UID {
-		t.Fatal("transport switch lost groups")
+	failed := messages[0]
+	post(bob, "/api/v1/groups/invitations", map[string]string{"group_id": group.UID, "user_id": aliceKey})
+	waitFor("RNS group invitation", func() bool {
+		return json.Unmarshal(get(alice, "/api/v1/groups"), &groups) == nil && len(groups) == 1 && groups[0].UID == group.UID
+	})
+	path := failed.Files[0].Path
+	retry := map[string]string{"message_id": failed.ID}
+	if err := os.Rename(path, path+".unavailable"); err != nil {
+		t.Fatal("failed to move fixture attachment")
+	}
+	encoded, _ := json.Marshal(retry)
+	if status, _ := request(alice, http.MethodPost, "/api/v1/messages/retry", bytes.NewReader(encoded), "application/json"); status != http.StatusBadGateway {
+		t.Fatal("unavailable attachment was accepted for retry")
+	}
+	messages = history(alice, group.UID)
+	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != failed.SendError {
+		t.Fatal("unsuccessful retry lost or duplicated the message")
+	}
+	if err := os.Rename(path+".unavailable", path); err != nil {
+		t.Fatal("failed to restore fixture attachment")
+	}
+	var result struct {
+		Status  string         `json:"status"`
+		Message historyMessage `json:"message"`
+	}
+	if err := json.Unmarshal(post(alice, "/api/v1/messages/retry", retry), &result); err != nil {
+		t.Fatal("invalid retry response")
+	}
+	if result.Status != "ok" || result.Message.ID != failed.ID || !result.Message.Timestamp.Equal(failed.Timestamp) || result.Message.SendError != "" || len(result.Message.Files) != 1 || result.Message.Files[0].TotalChunks == 0 {
+		t.Fatal("retry did not preserve message identity and queue the attachment")
+	}
+	if status, _ := request(alice, http.MethodPost, "/api/v1/messages/retry", bytes.NewReader(encoded), "application/json"); status != http.StatusBadGateway {
+		t.Fatal("a queued attachment was retried twice")
+	}
+	if status, _ := request(alice, http.MethodDelete, "/api/v1/messages/failed/"+failed.ID, nil, ""); status != http.StatusBadGateway {
+		t.Fatal("a queued attachment was deleted as a failure")
+	}
+	stopAlice()
+	alice, _ = startBot("alice", alicePort)
+	messages = history(alice, group.UID)
+	if len(messages) != 1 || messages[0].ID != failed.ID || messages[0].SendError != "" {
+		t.Fatal("successful retry did not survive restart without duplicates")
 	}
 }

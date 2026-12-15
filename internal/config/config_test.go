@@ -18,6 +18,7 @@ func TestFromEnvironmentRequiresCredentials(t *testing.T) {
 func TestRNSConfiguration(t *testing.T) {
 	t.Setenv("BOT_API_TOKEN", "token")
 	t.Setenv("HUGINN_USERNAME", "rns-bot")
+	t.Setenv("BOT_API_ADDR", "")
 	dir := t.TempDir()
 	configFile := filepath.Join(dir, "rns", "config")
 	if err := os.MkdirAll(filepath.Dir(configFile), 0700); err != nil {
@@ -32,6 +33,9 @@ func TestRNSConfiguration(t *testing.T) {
 	cfg, err := FromEnvironment()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Address != ":8081" {
+		t.Fatal("unexpected default bind address")
 	}
 	if cfg.MuninnAddr != "rns://0123456789abcdef0123456789abcdef" || cfg.RNSConfig != configFile || cfg.Database != filepath.Join(dir, "huginn.db") {
 		t.Fatal("RNS normalization changed the database or lost the config path")
@@ -57,42 +61,11 @@ func TestRNSConfiguration(t *testing.T) {
 	if _, err := FromEnvironment(); err != nil {
 		t.Fatal(err)
 	}
-	// An existing HTTP deployment does not require any RNS files.
-	t.Setenv("MUNINN_ADDR", "https://muninn.example")
-	t.Setenv("HUGINN_RNS_CONFIG", filepath.Join(dir, "missing"))
-	if _, err := FromEnvironment(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFromEnvironmentDefaults(t *testing.T) {
-	t.Setenv("BOT_API_TOKEN", "token")
-	t.Setenv("HUGINN_USERNAME", "weather-bot")
-	t.Setenv("BOT_API_ADDR", "")
-	t.Setenv("MUNINN_ADDR", "http://muninn.internal:8080")
-	config, err := FromEnvironment()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config.Address != ":8081" || config.MuninnAddr != "http://muninn.internal:8080" {
-		t.Fatal("unexpected default bind address or Muninn ENV address")
-	}
-}
-
-func TestMuninnAddressFromEnvironment(t *testing.T) {
-	t.Setenv("BOT_API_TOKEN", "token")
-	t.Setenv("HUGINN_USERNAME", "weather-bot")
-	for _, value := range []string{"", "   ", "muninn.internal:8080", "ftp://muninn.internal", "https://", "http://muninn.internal?x=1", "http://muninn.internal#fragment"} {
-		t.Run(value, func(t *testing.T) {
-			t.Setenv("MUNINN_ADDR", value)
-			if _, err := FromEnvironment(); err == nil {
-				t.Fatal("expected invalid or missing MUNINN_ADDR error")
-			}
-		})
-	}
-	t.Setenv("MUNINN_ADDR", " https://muninn.internal/directory/ ")
-	cfg, err := FromEnvironment()
-	if err != nil || cfg.MuninnAddr != "https://muninn.internal/directory" {
-		t.Fatalf("normalized Muninn address = %q, err = %v", cfg.MuninnAddr, err)
+	// The config file exists, so only the destination can cause validation to fail.
+	for _, value := range []string{"", " ", "127.0.0.1:4242", "http://example.test", "https://example.test", "0123456789abcdef0123456789abcdef"} {
+		t.Setenv("MUNINN_ADDR", value)
+		if _, err := FromEnvironment(); err == nil || !strings.Contains(err.Error(), "MUNINN_ADDR") {
+			t.Fatal("expected invalid or missing MUNINN_ADDR error")
+		}
 	}
 }

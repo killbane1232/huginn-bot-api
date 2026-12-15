@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/killbane1232/huginn-bot-api/internal/core"
-	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -52,15 +50,7 @@ func TestNativeHTTPEditsSurviveRestart(t *testing.T) {
 	if library == "" {
 		t.Skip("requires rebuilt native library")
 	}
-	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			w.WriteHeader(201)
-			return
-		}
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer directory.Close()
-	options := core.Options{LibraryPath: library, Username: "edit-bot", MuninnAddr: directory.URL, Database: filepath.Join(t.TempDir(), "core.db"), ChunkTTL: "1w"}
+	options := offlineOptions(t, library, "edit-bot")
 	client, err := core.Open(options)
 	if err != nil {
 		t.Fatal(err)
