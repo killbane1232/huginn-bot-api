@@ -373,6 +373,14 @@ func (s *Server) editMessage(response http.ResponseWriter, request *http.Request
 		writeError(response, http.StatusBadRequest, "expected_revision must not be negative")
 		return
 	}
+	if body.ExpectedRevision == nil && body.ExpectedRevisionID != "" {
+		writeError(response, http.StatusBadRequest, "expected_revision_id requires expected_revision")
+		return
+	}
+	if body.ExpectedRevision != nil && *body.ExpectedRevision > 0 && body.ExpectedRevisionID == "" {
+		writeError(response, http.StatusBadRequest, "edited versions require expected_revision_id")
+		return
+	}
 	if len(body.ReplyMarkup) > 0 {
 		var markup *core.InlineKeyboardMarkup
 		decoder := json.NewDecoder(strings.NewReader(string(body.ReplyMarkup)))
