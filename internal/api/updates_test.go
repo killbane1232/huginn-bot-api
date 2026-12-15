@@ -3,10 +3,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -100,6 +104,107 @@ func (w disconnectedWriter) FlushError() error {
 	return errors.New("client disconnected")
 }
 
+// Seed the native journal only while the offline fixture is closed. Use the
+// bot's own login with another signing key: a namesake is a real sender.
+func seedIncomingUpdates(t *testing.T, opts core.Options, count int) []string {
+	t.Helper()
+	dsn := url.URL{Scheme: "file", Path: opts.Database, RawQuery: "mode=rw"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var owner string
+	if err := tx.QueryRow(`SELECT json_extract(value,'$.sign_public') FROM config_values WHERE name='crypto_keys'`).Scan(&owner); err != nil || owner == "" {
+		t.Fatal("missing bot signing key", err)
+	}
+	public, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	author := opts.Username + ":" + base64.StdEncoding.EncodeToString(public)
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("incoming-%03d", i)
+		data, err := json.Marshal(map[string]any{
+			"msg_id": ids[i], "from": opts.Username, "author_key": author, "chat_id": author,
+			"text": "fixture", "timestamp": time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("INSERT INTO bot_updates(owner,kind,data) VALUES(?,'message',?)", owner, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// The legacy subscription already exists, so acknowledging the named reader
+// cannot collect events before we also exercise the compatibility endpoint.
+func checkIncomingAfterOwnUpdates(t *testing.T, server *Server, want string) {
+	t.Helper()
+	var firstID string
+	for _, query := range []string{"&consumer=worker", ""} {
+		path := updatesPath + "?timeout=0" + query
+		var cursor int64
+		for attempts := 0; ; attempts++ {
+			if attempts > 8 {
+				t.Fatalf("%s: reader never reached the incoming event", path)
+			}
+			poll := path
+			if query != "" {
+				poll += "&cursor=" + strconv.FormatInt(cursor, 10)
+			}
+			w := doRequest(t, server, httptest.NewRequest("GET", poll, nil), "", 200)
+			var result core.Update
+			var event struct {
+				Type string          `json:"type"`
+				Data json.RawMessage `json:"data"`
+			}
+			if json.Unmarshal(w.Body.Bytes(), &result) != nil || json.Unmarshal(result.Event, &event) != nil || event.Type == "" {
+				t.Fatalf("%s: own events hid the next incoming message", path)
+			}
+			switch event.Type {
+			case "peers", "muninn_connection":
+				// Startup and group creation can also produce state snapshots.
+			case "message":
+				var msg historyMessage
+				if json.Unmarshal(event.Data, &msg) != nil || msg.ID != want || msg.SendError != "" {
+					t.Fatalf("%s: returned an outgoing message instead of the incoming one", path)
+				}
+				if query != "" {
+					firstID = strconv.FormatInt(result.ID, 10)
+					again := doRequest(t, server, httptest.NewRequest("GET", path, nil), "", 200)
+					if result.ID == 0 || !bytes.Equal(again.Body.Bytes(), w.Body.Bytes()) {
+						t.Fatal("skipping own messages also consumed an incoming event")
+					}
+				} else if w.Header().Get("X-Huginn-Update-Id") != firstID {
+					t.Fatal("legacy and named consumers received different incoming events")
+				}
+			default:
+				t.Fatalf("%s: unexpected event %s", path, event.Type)
+			}
+			if query != "" {
+				body := fmt.Sprintf(`{"consumer":"worker","update_id":%d}`, result.ID)
+				doRequest(t, server, httptest.NewRequest("POST", updatesPath+"/ack", strings.NewReader(body)), "", 200)
+				cursor = result.ID
+			}
+			if event.Type == "message" {
+				break
+			}
+		}
+	}
+}
+
 func TestNativeHTTPDurableUpdates(t *testing.T) {
 	library := os.Getenv("HUGINN_CORE_TEST_LIBRARY")
 	if library == "" {
@@ -119,7 +224,7 @@ func TestNativeHTTPDurableUpdates(t *testing.T) {
 		t.Cleanup(func() { _ = c.Close() })
 		server = openServer(t, c, dir)
 	}
-	restart := func() {
+	stop := func() {
 		t.Helper()
 		if err := server.Close(); err != nil {
 			t.Fatal(err)
@@ -127,23 +232,12 @@ func TestNativeHTTPDurableUpdates(t *testing.T) {
 		if err := client.Close(); err != nil {
 			t.Fatal(err)
 		}
-		open()
 	}
 	open()
+	stop()
 	const count = 135
-	ids := make([]string, 0, count)
-	for range count {
-		r := httptest.NewRequest("POST", "/api/v1/messages", strings.NewReader(`{"chat_id":"unknown","text":"fixture"}`))
-		w := doRequest(t, server, r, "", 200)
-		var accepted struct {
-			ID string `json:"message_id"`
-		}
-		if json.Unmarshal(w.Body.Bytes(), &accepted) != nil || accepted.ID == "" {
-			t.Fatal("send failed")
-		}
-		ids = append(ids, accepted.ID)
-	}
-	restart() // No reader existed while the messages arrived.
+	ids := seedIncomingUpdates(t, opts, count)
+	open() // No reader existed while the messages arrived.
 	poll := func(name string) core.Update {
 		t.Helper()
 		w := doRequest(t, server, httptest.NewRequest("GET", updatesPath+"?timeout=0&consumer="+name, nil), "", 200)
@@ -164,7 +258,8 @@ func TestNativeHTTPDurableUpdates(t *testing.T) {
 		t.Fatal("independent readers missed the head of the queue")
 	}
 	ack("reader", first.ID+1, 409)
-	restart() // The previous response or its acknowledgement may have been lost.
+	stop()
+	open() // The previous response or its acknowledgement may have been lost.
 	again := poll("reader&cursor=0")
 	if again.ID != first.ID || !bytes.Equal(again.Event, first.Event) {
 		t.Fatal("unacknowledged event changed on restart")
@@ -210,7 +305,7 @@ func TestNativeHTTPDurableUpdates(t *testing.T) {
 			t.Fatal(err)
 		}
 		if event.Type == "message" {
-			if seen >= count || event.Data.ID != ids[seen] || event.Data.SendError == "" {
+			if seen >= count || event.Data.ID != ids[seen] || event.Data.SendError != "" {
 				t.Fatalf("missing or duplicate event at %d", seen)
 			}
 			seen++

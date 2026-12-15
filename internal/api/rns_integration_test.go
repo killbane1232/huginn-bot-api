@@ -332,6 +332,35 @@ func TestRNSBotAPIEndToEnd(t *testing.T) {
 		}
 		return false
 	})
+	// Alice's own text and attachment precede Bob's reply in the journal.
+	// The first message the bot actually sees must be Bob's.
+	waitFor("incoming reply without outgoing echoes", func() bool {
+		var update struct {
+			Event struct {
+				Type string          `json:"type"`
+				Data json.RawMessage `json:"data"`
+			} `json:"event"`
+		}
+		if err := json.Unmarshal(get(alice, "/api/v1/updates?timeout=0"), &update); err != nil {
+			t.Fatal("invalid update response")
+		}
+		switch update.Event.Type {
+		case "peers", "muninn_connection":
+			return false
+		case "message":
+			var msg struct {
+				Author string `json:"author_key"`
+				Text   string `json:"text"`
+			}
+			if json.Unmarshal(update.Event.Data, &msg) != nil || msg.Author != bobKey || msg.Text != "RNS reply after restart" {
+				t.Fatal("expected only the incoming reply")
+			}
+			return true
+		default:
+			t.Fatal("expected the incoming reply after the outgoing messages")
+			return false
+		}
+	})
 	// A group is unknown locally until its invitation arrives. This exercises
 	// failed file retries with a real recipient becoming available over RNS.
 	uploadFile(alice, group.UID)

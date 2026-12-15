@@ -174,7 +174,7 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 		}
 		return messages
 	}
-	restart := func() {
+	stop := func() {
 		t.Helper()
 		if err := server.Close(); err != nil {
 			t.Fatal(err)
@@ -182,6 +182,10 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 		if err := client.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	restart := func() {
+		t.Helper()
+		stop()
 		open()
 	}
 	// The first event confirms that the bridge subscribed before the send.
@@ -235,27 +239,28 @@ func TestNativeHTTPFailedMessageLifecycle(t *testing.T) {
 	if failed.Files[0].Filename != "приложение" || filepath.Base(failed.Files[0].Path) != "приложение" {
 		t.Fatal("original filename lost")
 	}
-	gotEvent := false
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		raw := jsonRequest(http.MethodGet, "/api/v1/updates?timeout=1", "", http.StatusOK)
-		var update struct {
-			Event struct {
-				Type string         `json:"type"`
-				Data historyMessage `json:"data"`
-			} `json:"event"`
-		}
-		if err := json.Unmarshal(raw, &update); err == nil && update.Event.Type == "message" && update.Event.Data.ID == failed.ID {
-			if update.Event.Data.SendError != failed.SendError {
-				t.Fatal("message event lost send_error")
-			}
-			gotEvent = true
-			break
-		}
+	// Queue a real group message and edit next to the failed upload. All three
+	// are local receipts, not incoming commands, even after a restart.
+	groupJSON, err := client.CreateGroup("fixture")
+	var group struct {
+		UID string `json:"uid"`
 	}
-	if !gotEvent {
-		t.Fatal("saved failure did not produce a message event")
+	if err != nil || json.Unmarshal(groupJSON, &group) != nil || group.UID == "" {
+		t.Fatal("group creation failed")
 	}
-	restart()
+	jsonRequest(http.MethodPost, "/api/v1/messages", `{"chat_id":"`+group.UID+`","text":"fixture"}`, http.StatusOK)
+	sent := history(group.UID)
+	if len(sent) != 1 || sent[0].ID == "" || sent[0].SendError != "" {
+		t.Fatal("missing queued group message")
+	}
+	jsonRequest(http.MethodPatch, "/api/v1/messages/"+sent[0].ID, `{"text":"edited fixture"}`, http.StatusOK)
+	stop()
+	incoming := seedIncomingUpdates(t, options, 1)
+	open()
+	checkIncomingAfterOwnUpdates(t, server, incoming[0])
+	if edited := history(group.UID); len(edited) != 1 || edited[0].ID != sent[0].ID || edited[0].Text != "edited fixture" {
+		t.Fatal("filtering updates lost an outgoing edit from history")
+	}
 	if !bytes.Equal(attachment(http.StatusOK), raw) {
 		t.Fatal("idempotent submission after restart did not replay the acceptance")
 	}

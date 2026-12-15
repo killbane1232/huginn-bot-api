@@ -200,7 +200,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, body sendMessageRe
 	if file != nil {
 		paths = []string{file.path}
 	}
-	// A consumer can delete a failure as soon as it appears in /updates,
+	// A client can delete a failure as soon as it appears in history,
 	// before this POST returns. Finish recording its ownership first.
 	tracked := file != nil || key != nil
 	if tracked {
