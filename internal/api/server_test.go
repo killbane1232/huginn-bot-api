@@ -296,8 +296,9 @@ func TestFileUploadUsesPrivatePersistentFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
-		t.Fatalf("permissions = %o, want 640", info.Mode().Perm())
+	// A private process umask may additionally remove group read.
+	if perm := info.Mode().Perm(); perm != 0o640 && perm != 0o600 {
+		t.Fatalf("permissions = %o, want 640 or 600", perm)
 	}
 }
 
