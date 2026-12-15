@@ -72,6 +72,7 @@ func (s *Server) Close() error {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.health)
+	s.mux.HandleFunc("GET /readyz", s.readiness)
 	s.mux.Handle("GET /api/v1/me", s.authorize(http.HandlerFunc(s.getMe)))
 	s.mux.Handle("GET /api/v1/peers", s.authorize(http.HandlerFunc(s.getPeers)))
 	s.mux.Handle("GET /api/v1/messages", s.authorize(http.HandlerFunc(s.getMessages)))
@@ -97,19 +98,23 @@ func (s *Server) ServeHTTP(response http.ResponseWriter, request *http.Request) 
 
 func (s *Server) authorize(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		header := request.Header.Get("Authorization")
-		provided := strings.TrimPrefix(header, "Bearer ")
-		validFormat := strings.HasPrefix(header, "Bearer ") && provided != ""
-		providedHash := sha256.Sum256([]byte(provided))
-		expectedHash := sha256.Sum256([]byte(s.token))
-		validToken := subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) == 1
-		if !validFormat || !validToken {
-			response.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(response, http.StatusUnauthorized, "unauthorized")
-			return
+		if s.checkToken(response, request) {
+			next.ServeHTTP(response, request)
 		}
-		next.ServeHTTP(response, request)
 	})
+}
+
+func (s *Server) checkToken(response http.ResponseWriter, request *http.Request) bool {
+	provided, bearer := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
+	providedHash := sha256.Sum256([]byte(provided))
+	expectedHash := sha256.Sum256([]byte(s.token))
+	validToken := subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) == 1
+	if !bearer || provided == "" || !validToken || len(request.Header.Values("Authorization")) != 1 {
+		response.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(response, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	return true
 }
 
 func (s *Server) health(response http.ResponseWriter, _ *http.Request) {
